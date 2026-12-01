@@ -172,6 +172,42 @@ fn resolve_model_maps_claude_aliases_to_priced_ids() {
         );
         assert!(crate::pricing::calc_cost_usd(&model, 1_000, 1_000, 0, 0, 0) > 0.0);
     }
+    // 별칭이 어느 단가에 걸리는지 고정한다 (claude-api 단가표 2026-11-03 + state.db 실측 대조).
+    // (입력 1M, 출력 1M, 캐시 읽기 1M, 1h 캐시 쓰기 1M) 각각의 USD.
+    let rate = |alias: &str| {
+        let m = resolve_model(alias);
+        let c = |i, o, r, w1h| crate::pricing::calc_cost_usd(&m, i, o, r, 0, w1h);
+        (
+            c(1_000_000, 0, 0, 0),
+            c(0, 1_000_000, 0, 0),
+            c(0, 0, 1_000_000, 0),
+            c(0, 0, 0, 1_000_000),
+        )
+    };
+    let close = |got: (f64, f64, f64, f64), want: (f64, f64, f64, f64), alias: &str| {
+        let pairs = [
+            (got.0, want.0),
+            (got.1, want.1),
+            (got.2, want.2),
+            (got.3, want.3),
+        ];
+        assert!(
+            pairs.iter().all(|(g, w)| (g - w).abs() < 1e-9),
+            "{alias}: got {got:?}, want {want:?}"
+        );
+    };
+    close(rate("opus"), (4.0, 20.0, 0.20, 8.0), "opus");
+    close(rate("sonnet"), (2.0, 10.0, 0.10, 4.0), "sonnet");
+    close(rate("fable"), (8.0, 40.0, 0.20, 16.0), "fable");
+    // Haiku 5.5 는 요청 입력 100K 이하 $0.10/$0.50, 초과 $0.50/$2.50.
+    let haiku = resolve_model("haiku");
+    let small = crate::pricing::calc_cost_usd(&haiku, 100_000, 100_000, 0, 0, 0);
+    assert!((small - (0.01 + 0.05)).abs() < 1e-9, "haiku small={small}");
+    let large = crate::pricing::calc_cost_usd(&haiku, 100_001, 0, 0, 0, 0);
+    assert!(
+        (large - 100_001.0 * 0.50 / 1e6).abs() < 1e-9,
+        "haiku large={large}"
+    );
 }
 
 #[test]

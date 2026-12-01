@@ -435,6 +435,37 @@ mod tests {
         assert!((legacy - 3.0).abs() < 0.001, "sonnet-4-6 cost={legacy}");
     }
 
+    // 회귀: 5.5 세대·Fable 5.2 는 같은 세대 키와 단가가 다르다 (claude-api 단가표 2026-11-03).
+    // 키가 없으면 claude-opus($5/$25, cache 0.1x), claude-sonnet-5(cache $0.20),
+    // claude-haiku($1/$5, 10배), claude-fable-5($10/$50)로 잘못 매칭됐다. Opus 5.5 는 2026-12-01
+    // Hermes state.db 의 provider_cost_api 금액과 일치함을 확인했다(1h 캐시 쓰기 기준).
+    #[test]
+    fn test_calc_cost_5_5_generation_and_fable_5_2_official_rates() {
+        let c = |m: &str, i, o, r, w5, w1| calc_cost_usd(m, i, o, r, w5, w1);
+        let m = 1_000_000;
+        for (model, input, output, read) in [
+            ("claude-opus-5-5", 4.0, 20.0, 0.20),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+            ("claude-fable-5-2", 8.0, 40.0, 0.20),
+            ("claude-mythos-5-2", 8.0, 40.0, 0.20),
+        ] {
+            assert!((c(model, m, 0, 0, 0, 0) - input).abs() < 1e-9, "{model} input");
+            assert!((c(model, 0, m, 0, 0, 0) - output).abs() < 1e-9, "{model} output");
+            assert!((c(model, 0, 0, m, 0, 0) - read).abs() < 1e-9, "{model} cache read");
+            assert!((c(model, 0, 0, 0, 0, m) - 2.0 * input).abs() < 1e-9, "{model} 1h write");
+        }
+        // Opus 5.5 실측 행 364/10144/152026/19237(1h) → Hermes $0.3886372
+        let row = c("claude-opus-5-5", 364, 10_144, 152_026, 0, 19_237);
+        assert!((row - 0.3886372).abs() < 1e-7, "opus-5-5 row={row}");
+        // Haiku 5.5: 요청 입력 100K 이하 $0.10/$0.50, 초과 $0.50/$2.50.
+        assert!((c("claude-haiku-5-5", 100_000, 0, 0, 0, 0) - 0.01).abs() < 1e-9);
+        assert!((c("claude-haiku-5-5", 100_001, 0, 0, 0, 0) - 0.0500005).abs() < 1e-9);
+        // 이전 세대 키는 그대로.
+        assert!((c("claude-sonnet-5", 0, 0, m, 0, 0) - 0.2).abs() < 1e-9);
+        assert!((c("claude-opus-5", m, 0, 0, 0, 0) - 5.0).abs() < 1e-9);
+        assert!((c("claude-haiku-4-5", m, 0, 0, 0, 0) - 1.0).abs() < 1e-9);
+    }
+
     // 회귀: Fable 5.1 은 cache read 만 0.025x($0.25/MTok). 나머지 항목은 Fable 5 와 동일.
     // 키가 없으면 claude-fable-5 로 매칭돼 cache read 가 4배($1.00) 과대 계상됐다.
     #[test]
