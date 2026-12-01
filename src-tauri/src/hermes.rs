@@ -31,8 +31,31 @@
 //!   폴더 이름의 프로젝트가 없었다. 그래서 Hermes 쪽에서 센다.
 //! - codex-lb(billing_provider `custom`) 세션은 HTTP 로 직접 호출해 Codex CLI 로그가 없다.
 //! - Hermes 의 `codex app-server` 런타임은 공유 Codex 홈(기본 `~/.codex`)에 rollout 을 남겨
-//!   Codex 수집기가 이미 센다(`agent/codex_runtime.py`). 이런 세션은
-//!   `model_config.codex_thread_id` 키가 있어 Hermes 쪽에서 제외한다.
+//!   Codex 수집기가 이미 센다(`agent/codex_runtime.py`, 추론 — 실제 세션으로는 미관측).
+//!   그래서 이런 세션의 본 루프 행(task='')은 Hermes 쪽에서 빼고, 보조 호출 행(task!='')은
+//!   센다: background review 는 app-server 부모라도 `codex_responses` 로 직접 호출하고
+//!   (`agent/background_review.py`) title·compression 도 보조 클라이언트라 rollout 에 없다.
+//!   app-server 세션 표시는 폴링 시점의 한 번 확인으로는 부족하다 — `codex_thread_id` 는 resume
+//!   실패 때 지워졌다가 턴이 끝나야 다시 쓰이고, 첫 턴이 retire 되면 아예 안 쓰인다. 그래서
+//!   (1) `codex_thread_id`, (2) 경로의 `api_mode='codex_app_server'`, (3) `prompt_cache_clock`
+//!   의 `reason='codex_app_server'`(토큰과 같은 쓰기로 저장됨) 중 하나라도 보이면 그 세션 id 를
+//!   로컬 `hermes_codex_sessions` 에 영구 기록하고 이후 폴링에서도 계속 뺀다.
+//!   남는 한계: 표시가 하나도 보이기 전에 폴링된 본 루프 증가분은 이미 Hermes 쪽에 들어가 있다
+//!   (캐시 토큰 0 인 첫 턴이 retire 된 경우 등). 되돌리지는 않는다.
+//!
+//! 캐시 쓰기 TTL: Claude 구독 풀(`claude-subscription*`) 본 루프는 `claude -p` 기본값인 1h 캐시로
+//! 쓴다. `directsdk.py` 는 위임 자식(`hermes_cache_ttl=='5m'`)에만 `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`
+//! 을 준다. 2026-12-01 state.db 실측: `cost_source='provider_cost_api'` 금액이 캐시 쓰기를 입력 2배
+//! (1h)로 계산할 때만 정확히 맞고(예: sonnet 356/8/0/16285 → $0.065932), 세션
+//! `prompt_cache_clock.tier` 도 '1h'(confidence 'proven')였다. 그래서 이 풀은 `cache_write_1h` 로
+//! 저장하고, 세션 clock tier 가 '5m' 이면 5m 로 둔다. 그 밖의 provider 는 TTL 을 모르므로
+//! Codex 와 같은 관례(5m, 1.25x)로 둔다. clock 은 세션의 최근 값 하나뿐이라 한 세션 안에서
+//! TTL 이 바뀌면 전부 마지막 값으로 계산된다(한계).
+//!
+//! 시각: 증가분은 그 버킷의 Hermes `last_seen`(마지막 호출 시각) 하나로 찍힌다. 첫 폴링의 기존
+//! 누적분뿐 아니라, 앱이 꺼져 있던 동안 쌓인 증가분도 전부 마지막 호출 날짜로 몰린다(일·시간별
+//! 차트와 Supabase 일·시간 집계에서 날짜가 옮겨질 수 있다). Hermes 가 호출별 시각을 남기지 않아
+//! 정확히 나눌 방법이 없다. 중복은 아니다.
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -112,35 +135,62 @@ impl Counters {
     }
 }
 
-/// (Hermes 세션, Hermes 모델 문자열) 하나의 누적 카운터.
+/// (Hermes 세션, 모델, billing_provider, 본 루프/보조) 하나의 누적 카운터.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bucket {
     pub session_id: String,
     pub model: String,
+    pub billing_provider: String,
+    /// 보조 호출(task != '') 합계인지. app-server 세션에서 본 루프만 빼려고 나눈다.
+    pub aux: bool,
+    /// 캐시 쓰기를 1h(입력 2배) 요율로 저장할지 (헤더 주석 "캐시 쓰기 TTL").
+    pub cache_write_1h: bool,
     pub ts_ms: i64,
     pub totals: Counters,
 }
 
 impl Bucket {
     fn key(&self) -> String {
-        format!("{}:{}", self.session_id, self.model)
+        format!(
+            "{}:{}:{}:{}",
+            self.session_id,
+            self.model,
+            self.billing_provider,
+            if self.aux { "aux" } else { "main" }
+        )
     }
+}
+
+/// 한 번 읽은 결과: 버킷과, 이번에 app-server 로 보인 세션 id(로컬에 영구 기록할 것).
+#[derive(Debug, Default)]
+pub(crate) struct ReadResult {
+    pub buckets: Vec<Bucket>,
+    pub codex_sessions: Vec<String>,
 }
 
 struct SessionRow {
     id: String,
     model: Option<String>,
+    billing_provider: String,
     started_at: f64,
     activity_at: f64,
     totals: Counters,
     via_codex_app_server: bool,
+    cache_tier_5m: bool,
 }
 
 struct ModelUsageRow {
     session_id: String,
     model: String,
+    billing_provider: String,
+    aux: bool,
     last_seen: Option<f64>,
     totals: Counters,
+}
+
+/// Claude 구독 풀 본 루프는 1h 캐시로 쓴다. 세션 clock 이 5m 를 보이면(위임 자식) 5m.
+fn writes_1h_cache(billing_provider: &str, session_tier_5m: bool) -> bool {
+    billing_provider.starts_with("claude-subscription") && !session_tier_5m
 }
 
 /// 같은 내용을 60초마다 다시 찍지 않도록 키당 한 번만 로그한다.
@@ -187,9 +237,22 @@ fn secs_to_ms(secs: f64) -> i64 {
     (secs * 1000.0) as i64
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |r| r.get(0),
+    )
+}
+
 /// state.db 를 읽기 전용으로 열어 보존 컷오프 이후 활동한 세션의 누적 카운터를 읽는다.
 /// 두 표를 한 읽기 트랜잭션(같은 스냅샷)에서 읽고 바로 닫는다.
-pub(crate) fn read_buckets(path: &Path, cutoff_secs: f64) -> rusqlite::Result<Vec<Bucket>> {
+/// `known_codex` 는 이전 폴링까지 app-server 로 기록된 세션 id (헤더 주석 참고).
+pub(crate) fn read_buckets(
+    path: &Path,
+    cutoff_secs: f64,
+    known_codex: &HashSet<String>,
+) -> rusqlite::Result<ReadResult> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -197,17 +260,37 @@ pub(crate) fn read_buckets(path: &Path, cutoff_secs: f64) -> rusqlite::Result<Ve
     conn.busy_timeout(READ_BUSY_TIMEOUT)?;
     let tx = conn.unchecked_transaction()?;
 
+    // 옛 Hermes DB 에는 없는 컬럼이 있어 있을 때만 읽는다.
+    let model_config = if has_column(&tx, "sessions", "model_config")? {
+        "CASE WHEN json_valid(s.model_config) THEN s.model_config END"
+    } else {
+        "NULL"
+    };
+    let cache_clock = if has_column(&tx, "sessions", "prompt_cache_clock")? {
+        "CASE WHEN json_valid(s.prompt_cache_clock) THEN s.prompt_cache_clock END"
+    } else {
+        "NULL"
+    };
+    let billing_provider = if has_column(&tx, "sessions", "billing_provider")? {
+        "COALESCE(s.billing_provider, '')"
+    } else {
+        "''"
+    };
+
     let active =
         "(COALESCE(s.last_activity_at, s.ended_at, s.started_at) >= ?1 OR s.started_at >= ?1)";
     let sessions: Vec<SessionRow> = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT s.id, s.model, s.started_at,
+            "SELECT s.id, s.model, {billing_provider}, s.started_at,
                     COALESCE(s.last_activity_at, s.ended_at, s.started_at),
                     COALESCE(s.input_tokens, 0), COALESCE(s.output_tokens, 0),
                     COALESCE(s.cache_read_tokens, 0), COALESCE(s.cache_write_tokens, 0),
                     COALESCE(s.api_call_count, 0),
-                    CASE WHEN json_valid(s.model_config)
-                         THEN json_type(s.model_config, '$.codex_thread_id') END IS NOT NULL
+                    COALESCE(json_type({model_config}, '$.codex_thread_id') IS NOT NULL
+                             OR json_extract({model_config}, '$.api_mode') = 'codex_app_server'
+                             OR json_extract({model_config}, '$.gateway_runtime.api_mode') = 'codex_app_server'
+                             OR json_extract({cache_clock}, '$.reason') = 'codex_app_server', 0),
+                    COALESCE(json_extract({cache_clock}, '$.tier') = '5m', 0)
              FROM sessions s
              WHERE {active}"
         ))?;
@@ -215,16 +298,18 @@ pub(crate) fn read_buckets(path: &Path, cutoff_secs: f64) -> rusqlite::Result<Ve
             Ok(SessionRow {
                 id: r.get(0)?,
                 model: r.get(1)?,
-                started_at: r.get(2)?,
-                activity_at: r.get(3)?,
+                billing_provider: r.get(2)?,
+                started_at: r.get(3)?,
+                activity_at: r.get(4)?,
                 totals: Counters {
-                    input: r.get(4)?,
-                    output: r.get(5)?,
-                    cache_read: r.get(6)?,
-                    cache_write: r.get(7)?,
-                    api_calls: r.get(8)?,
+                    input: r.get(5)?,
+                    output: r.get(6)?,
+                    cache_read: r.get(7)?,
+                    cache_write: r.get(8)?,
+                    api_calls: r.get(9)?,
                 },
-                via_codex_app_server: r.get(9)?,
+                via_codex_app_server: r.get(10)?,
+                cache_tier_5m: r.get(11)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -238,26 +323,29 @@ pub(crate) fn read_buckets(path: &Path, cutoff_secs: f64) -> rusqlite::Result<Ve
     )?;
     let usage: Vec<ModelUsageRow> = if has_model_usage {
         let mut stmt = tx.prepare(&format!(
-            "SELECT u.session_id, u.model, MAX(u.last_seen),
+            "SELECT u.session_id, u.model, u.billing_provider, u.task != '' AS aux,
+                    MAX(u.last_seen),
                     SUM(u.input_tokens), SUM(u.output_tokens),
                     SUM(u.cache_read_tokens), SUM(u.cache_write_tokens),
                     SUM(u.api_call_count)
              FROM session_model_usage u
              JOIN sessions s ON s.id = u.session_id
              WHERE {active}
-             GROUP BY u.session_id, u.model"
+             GROUP BY u.session_id, u.model, u.billing_provider, aux"
         ))?;
         let rows = stmt.query_map(params![cutoff_secs], |r| {
             Ok(ModelUsageRow {
                 session_id: r.get(0)?,
                 model: r.get(1)?,
-                last_seen: r.get(2)?,
+                billing_provider: r.get(2)?,
+                aux: r.get(3)?,
+                last_seen: r.get(4)?,
                 totals: Counters {
-                    input: r.get(3)?,
-                    output: r.get(4)?,
-                    cache_read: r.get(5)?,
-                    cache_write: r.get(6)?,
-                    api_calls: r.get(7)?,
+                    input: r.get(5)?,
+                    output: r.get(6)?,
+                    cache_read: r.get(7)?,
+                    cache_write: r.get(8)?,
+                    api_calls: r.get(9)?,
                 },
             })
         })?;
@@ -271,10 +359,14 @@ pub(crate) fn read_buckets(path: &Path, cutoff_secs: f64) -> rusqlite::Result<Ve
     };
     tx.commit()?;
 
-    Ok(build_buckets(sessions, usage))
+    Ok(build_buckets(sessions, usage, known_codex))
 }
 
-fn build_buckets(sessions: Vec<SessionRow>, usage: Vec<ModelUsageRow>) -> Vec<Bucket> {
+fn build_buckets(
+    sessions: Vec<SessionRow>,
+    usage: Vec<ModelUsageRow>,
+    known_codex: &HashSet<String>,
+) -> ReadResult {
     let mut usage_by_session: HashMap<String, Vec<ModelUsageRow>> = HashMap::new();
     for row in usage {
         usage_by_session
@@ -283,27 +375,37 @@ fn build_buckets(sessions: Vec<SessionRow>, usage: Vec<ModelUsageRow>) -> Vec<Bu
             .push(row);
     }
 
-    let mut buckets = Vec::new();
+    let mut result = ReadResult::default();
     for session in sessions {
-        if session.via_codex_app_server {
+        let app_server = session.via_codex_app_server || known_codex.contains(&session.id);
+        if app_server {
+            if session.via_codex_app_server && !known_codex.contains(&session.id) {
+                result.codex_sessions.push(session.id.clone());
+            }
             log_once(format!("app-server:{}", session.id), || {
                 format!(
-                    "session {} ran through codex app-server; its tokens are collected from Codex rollouts",
+                    "session {} ran through codex app-server; its main-loop tokens are collected from Codex rollouts, only auxiliary calls are counted here",
                     session.id
                 )
             });
-            continue;
         }
         let rows = usage_by_session.remove(&session.id).unwrap_or_default();
         if rows.is_empty() {
-            if session.totals.tokens() > 0 {
+            // 구버전 DB: sessions 카운터는 본 루프 합계다. app-server 세션이면 전부 rollout 쪽.
+            if session.totals.tokens() > 0 && !app_server {
                 let model = session
                     .model
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "unknown".to_owned());
-                buckets.push(Bucket {
+                result.buckets.push(Bucket {
                     session_id: session.id,
                     model,
+                    cache_write_1h: writes_1h_cache(
+                        &session.billing_provider,
+                        session.cache_tier_5m,
+                    ),
+                    billing_provider: session.billing_provider,
+                    aux: false,
                     ts_ms: secs_to_ms(session.activity_at.max(session.started_at)),
                     totals: session.totals,
                 });
@@ -311,38 +413,45 @@ fn build_buckets(sessions: Vec<SessionRow>, usage: Vec<ModelUsageRow>) -> Vec<Bu
             continue;
         }
 
-        let mut usage_sum = Counters::default();
-        for row in &rows {
-            usage_sum.add(&row.totals);
+        // sessions 카운터는 본 루프 호출만 더한다(보조 호출은 session_model_usage 에만 있다).
+        let mut main_sum = Counters::default();
+        for row in rows.iter().filter(|row| !row.aux) {
+            main_sum.add(&row.totals);
         }
-        if session.totals.exceeds_tokens(&usage_sum) {
+        if session.totals.exceeds_tokens(&main_sum) {
             // session_model_usage 를 거치지 않는 쓰기 경로가 생겼다는 신호. 두 표를 더하면 중복이
             // 될 수 있어 정본(session_model_usage)만 센다.
             log_once(format!("residual:{}", session.id), || {
                 format!(
                     "session {} counters exceed session_model_usage ({:?} > {:?}); counting session_model_usage only",
-                    session.id, session.totals, usage_sum
+                    session.id, session.totals, main_sum
                 )
             });
         }
         for row in rows {
+            if app_server && !row.aux {
+                continue;
+            }
             let seen = row.last_seen.unwrap_or(session.activity_at);
-            buckets.push(Bucket {
+            result.buckets.push(Bucket {
                 session_id: session.id.clone(),
                 model: row.model,
+                cache_write_1h: writes_1h_cache(&row.billing_provider, session.cache_tier_5m),
+                billing_provider: row.billing_provider,
+                aux: row.aux,
                 ts_ms: secs_to_ms(seen.max(session.started_at)),
                 totals: row.totals,
             });
         }
     }
-    buckets
+    result
 }
 
 /// 누적 증가분을 API 호출 수만큼 나눈 행으로 만든다. 요청 단위 행이어야
 /// `calc_cost_usd` 의 272K 초과(long context) 요율이 여러 호출의 합에 잘못 걸리지 않고,
 /// 나중에 recalc 가 저장된 행으로 다시 계산해도 같은 값이 나온다.
 /// 호출별 실제 크기는 모르므로 평균으로 나눈다(한계: 큰 요청 하나가 평균에 묻힐 수 있다).
-fn split_events(bucket: &Bucket, delta: &Counters) -> Vec<UsageEvent> {
+fn split_events(bucket: &Bucket, baseline: &Counters, delta: &Counters) -> Vec<UsageEvent> {
     let parts = delta.api_calls.clamp(1, delta.tokens().max(1));
     let model = resolve_model(&bucket.model);
     if !crate::pricing::has_price(&model) {
@@ -351,11 +460,15 @@ fn split_events(bucket: &Bucket, delta: &Counters) -> Vec<UsageEvent> {
         });
     }
     let message_id = format!("hermes:{}", bucket.key());
-    let t = &bucket.totals;
-    let snapshot = format!(
-        "{}:{}:{}:{}:{}",
-        t.input, t.output, t.cache_read, t.cache_write, t.api_calls
-    );
+    // request_id 는 (기준점 → 새 누적값) 구간이다. 카운터가 줄었다가 예전 누적값으로 다시
+    // 자라도 구간이 달라 INSERT OR IGNORE 에 조용히 버려지지 않는다.
+    let snap = |t: &Counters| {
+        format!(
+            "{}:{}:{}:{}:{}",
+            t.input, t.output, t.cache_read, t.cache_write, t.api_calls
+        )
+    };
+    let span = format!("{}->{}", snap(baseline), snap(&bucket.totals));
     (0..parts)
         .map(|i| {
             let share = |total: i64| total / parts + i64::from(i < total % parts);
@@ -365,6 +478,13 @@ fn split_events(bucket: &Bucket, delta: &Counters) -> Vec<UsageEvent> {
                 share(delta.cache_read),
                 share(delta.cache_write),
             );
+            // 1h 이면 cache_write_1h 에 담는다. 5m/1h 를 둘 다 0 으로 두면 calc_cost_usd 호출과
+            // db::recalc_cost_events 가 모두 5m(1.25x)로 계산한다(Codex 와 같은 관례).
+            let (cost_5m, cost_1h) = if bucket.cache_write_1h {
+                (0, cache_write)
+            } else {
+                (cache_write, 0)
+            };
             UsageEvent {
                 id: None,
                 source: SOURCE.to_owned(),
@@ -374,37 +494,44 @@ fn split_events(bucket: &Bucket, delta: &Counters) -> Vec<UsageEvent> {
                 output_tokens: Some(output),
                 cache_read: Some(cache_read),
                 cache_write: Some(cache_write),
-                // Hermes 는 캐시 쓰기 TTL 을 세션 표에 남기지 않는다. Codex 와 같은 관례로
-                // 5m/1h 를 비워 두면 recalc 와 같은 5m(1.25x) 요율로 계산된다.
                 cache_write_5m: Some(0),
-                cache_write_1h: Some(0),
+                cache_write_1h: Some(cost_1h),
                 cost_usd: Some(crate::pricing::calc_cost_usd(
-                    &model,
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    0,
+                    &model, input, output, cache_read, cost_5m, cost_1h,
                 )),
                 project: None,
                 session_id: Some(bucket.session_id.clone()),
                 message_id: Some(message_id.clone()),
-                request_id: Some(format!("{snapshot}#{i}")),
+                request_id: Some(format!("{span}#{i}")),
             }
         })
         .collect()
 }
 
+/// 이전 폴링까지 codex app-server 로 기록된 Hermes 세션 id.
+pub(crate) fn load_codex_sessions(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT session_id FROM hermes_codex_sessions")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// 버킷별 기준점과 비교해 증가분만 `usage_events` 에 넣고 기준점을 갱신한다.
-/// 같은 누적값으로 다시 불러도 아무것도 넣지 않는다(멱등). 넣은 행 수를 돌려준다.
+/// 같은 누적값으로 다시 불러도 아무것도 넣지 않는다(멱등). 실제로 넣은 행 수를 돌려준다.
+/// 새로 보인 app-server 세션 id 도 같은 트랜잭션에서 영구 기록한다.
 pub(crate) fn persist_buckets(
     conn: &Connection,
-    buckets: &[Bucket],
+    read: &ReadResult,
     cutoff_ms: i64,
 ) -> rusqlite::Result<usize> {
     let tx = conn.unchecked_transaction()?;
+    for session_id in &read.codex_sessions {
+        tx.execute(
+            "INSERT OR IGNORE INTO hermes_codex_sessions (session_id) VALUES (?1)",
+            params![session_id],
+        )?;
+    }
     let mut inserted = 0usize;
-    for bucket in buckets {
+    for bucket in &read.buckets {
         let key = bucket.key();
         let baseline = tx
             .query_row(
@@ -438,9 +565,16 @@ pub(crate) fn persist_buckets(
         let delta = raw_delta.clamp_non_negative();
         // 보존 컷오프 이전 활동은 넣지 않고 기준점만 옮긴다(watcher::persist_since 와 같은 규칙).
         if delta.tokens() > 0 && bucket.ts_ms >= cutoff_ms {
-            for event in split_events(bucket, &delta) {
+            for event in split_events(bucket, &baseline, &delta) {
                 crate::db::insert_usage_event(&tx, &event)?;
-                inserted += 1;
+                // source 가 hermes 라 insert_usage_event 는 INSERT 하나만 실행한다.
+                if tx.changes() > 0 {
+                    inserted += 1;
+                } else {
+                    log_once(format!("dup:{key}"), || {
+                        format!("delta rows for {key} already stored; skipped")
+                    });
+                }
             }
         }
         tx.execute(
@@ -466,9 +600,11 @@ pub fn poll_once(hermes_db: &Path, conn: &Connection, cutoff_ms: i64) -> Result<
     if !hermes_db.exists() {
         return Ok(0);
     }
-    let buckets = read_buckets(hermes_db, cutoff_ms as f64 / 1000.0)
+    let known_codex =
+        load_codex_sessions(conn).map_err(|e| format!("load codex sessions failed: {e}"))?;
+    let read = read_buckets(hermes_db, cutoff_ms as f64 / 1000.0, &known_codex)
         .map_err(|e| format!("read {} failed: {e}", hermes_db.display()))?;
-    persist_buckets(conn, &buckets, cutoff_ms).map_err(|e| format!("persist failed: {e}"))
+    persist_buckets(conn, &read, cutoff_ms).map_err(|e| format!("persist failed: {e}"))
 }
 
 #[cfg(test)]

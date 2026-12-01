@@ -304,8 +304,8 @@ fn rescan_once(
     let home = home_dir();
     let codex_home = crate::codex_home::resolve_current_codex_home();
     *state.claude_roots.lock().unwrap_or_else(|e| e.into_inner()) = claude_roots(&home);
-    for dir in dedupe_dirs(watch_dirs_for(&home, &codex_home)) {
-        if seen_dirs.insert(dir.clone()) {
+    for (dir, is_new) in rescan_dirs(&home, &codex_home, seen_dirs) {
+        if is_new {
             // 기동 뒤 생긴 폴더(새 Claude 계정 폴더, orca 홈)도 실시간 감시에 건다.
             eprintln!("[watcher] rescan tracking dir: {}", dir.display());
             let mut live = watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,6 +318,22 @@ fn rescan_once(
         }
         process_existing_files(&dir, state, app);
     }
+}
+
+/// 재스캔 대상 폴더와, 이번에 처음 보는 폴더인지(실시간 감시를 새로 걸어야 하는지).
+/// AppHandle 없이 테스트할 수 있게 rescan_once 에서 분리했다.
+fn rescan_dirs(
+    home: &Path,
+    codex_home: &Path,
+    seen_dirs: &mut HashSet<PathBuf>,
+) -> Vec<(PathBuf, bool)> {
+    dedupe_dirs(watch_dirs_for(home, codex_home))
+        .into_iter()
+        .map(|dir| {
+            let is_new = seen_dirs.insert(dir.clone());
+            (dir, is_new)
+        })
+        .collect()
 }
 
 /// Hermes state.db 1회 폴링. state.db 가 없으면(미설치) 조용히 넘어간다.

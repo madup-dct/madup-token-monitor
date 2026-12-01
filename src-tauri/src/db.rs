@@ -81,7 +81,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             cache_read    INTEGER NOT NULL,
             cache_write   INTEGER NOT NULL,
             api_calls     INTEGER NOT NULL
-        );",
+        );
+
+        -- codex app-server 로 한 번이라도 보인 Hermes 세션 (hermes.rs 참고). 표시 키가 나중에
+        -- 지워져도 본 루프 토큰을 Codex rollout 과 두 번 세지 않도록 영구 기록한다.
+        CREATE TABLE IF NOT EXISTS hermes_codex_sessions (session_id TEXT PRIMARY KEY);",
     )?;
 
     // 기존 DB의 누락된 컬럼 추가 (idempotent)

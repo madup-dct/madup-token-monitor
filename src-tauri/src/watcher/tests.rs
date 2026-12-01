@@ -1,6 +1,6 @@
 use super::{
     claude_roots, dedupe_dirs, detect_source, detect_source_for, extract_project_for,
-    persist_since, reset_if_truncated, watch_dirs_for, FileState,
+    persist_since, rescan_dirs, reset_if_truncated, watch_dirs_for, FileState,
 };
 use crate::models::{ToolCall, UsageEvent};
 use std::path::Path;
@@ -248,5 +248,53 @@ fn project_and_source_come_from_any_claude_root_including_symlink_targets() {
         extract_project_for(Path::new("/elsewhere/x/y.jsonl"), &roots),
         None
     );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn home_without_any_claude_dir_is_normal() {
+    // Given: Claude Code 를 한 번도 안 쓴 홈 (~/.claude, ~/.claude-* 모두 없음).
+    let home = temp_home("claude-none");
+
+    // When
+    let dirs = dedupe_dirs(watch_dirs_for(&home, &home.join(".codex")));
+    let roots = claude_roots(&home);
+
+    // Then: 오류 없이 감시 대상만 비고, 판정용 루트는 기본 경로 하나뿐이다.
+    assert!(dirs.is_empty(), "{dirs:?}");
+    assert_eq!(roots, vec![home.join(".claude/projects")]);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn claude_dir_created_after_startup_is_picked_up_by_rescan() {
+    // Given: 기동 시점에는 ~/.claude/projects 만 있다.
+    let home = temp_home("claude-late");
+    std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    let codex_home = home.join(".codex");
+    let mut seen = std::collections::HashSet::new();
+    let first = rescan_dirs(&home, &codex_home, &mut seen);
+    assert_eq!(first, vec![(home.join(".claude/projects"), true)]);
+
+    // When: 기동 뒤 새 계정 폴더가 생긴다 (CLAUDE_CONFIG_DIR=~/.claude-new 첫 실행).
+    std::fs::create_dir_all(home.join(".claude-new/projects/-Users-me-repo")).unwrap();
+    let second = rescan_dirs(&home, &codex_home, &mut seen);
+
+    // Then: 새 폴더만 새로 감시하고, 판정용 루트에도 들어간다.
+    assert_eq!(
+        second,
+        vec![
+            (home.join(".claude/projects"), false),
+            (home.join(".claude-new/projects"), true)
+        ]
+    );
+    let roots = claude_roots(&home);
+    assert!(roots.contains(&home.join(".claude-new/projects")));
+    let session = home.join(".claude-new/projects/-Users-me-repo/s.jsonl");
+    assert_eq!(
+        extract_project_for(&session, &roots).as_deref(),
+        Some("-Users-me-repo")
+    );
+    assert_eq!(detect_source(&session, &roots), "claude");
     std::fs::remove_dir_all(&home).unwrap();
 }

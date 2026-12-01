@@ -1,5 +1,6 @@
 use super::{persist_buckets, poll_once, read_buckets, resolve_model, SOURCE};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +29,7 @@ fn create_hermes_db(path: &Path) -> Connection {
              input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
              cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
              reasoning_tokens INTEGER DEFAULT 0, billing_provider TEXT,
-             last_activity_at REAL, api_call_count INTEGER DEFAULT 0
+             last_activity_at REAL, api_call_count INTEGER DEFAULT 0, prompt_cache_clock TEXT
          );
          CREATE TABLE session_model_usage (
              session_id TEXT NOT NULL, model TEXT NOT NULL,
@@ -48,6 +49,7 @@ fn create_hermes_db(path: &Path) -> Connection {
 struct Usage<'a> {
     session: &'a str,
     model: &'a str,
+    provider: &'a str,
     task: &'a str,
     calls: i64,
     input: i64,
@@ -64,8 +66,9 @@ fn record(conn: &Connection, u: &Usage, aux: bool) {
     conn.execute(
         "INSERT INTO session_model_usage
             (session_id, model, task, api_call_count, input_tokens, output_tokens,
-             cache_read_tokens, cache_write_tokens, reasoning_tokens, first_seen, last_seen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             cache_read_tokens, cache_write_tokens, reasoning_tokens, first_seen, last_seen,
+             billing_provider)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
          ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task)
          DO UPDATE SET api_call_count = api_call_count + excluded.api_call_count,
                        input_tokens = input_tokens + excluded.input_tokens,
@@ -84,7 +87,8 @@ fn record(conn: &Connection, u: &Usage, aux: bool) {
             u.cache_read,
             u.cache_write,
             u.reasoning,
-            u.last_seen
+            u.last_seen,
+            u.provider
         ],
     )
     .expect("record model usage");
@@ -181,6 +185,7 @@ fn poll_maps_rows_and_repeated_polls_never_double_count() {
         &Usage {
             session: "s-opus",
             model: "opus",
+            provider: "",
             task: "",
             calls: 3,
             input: 356,
@@ -236,6 +241,7 @@ fn poll_maps_rows_and_repeated_polls_never_double_count() {
         &Usage {
             session: "s-opus",
             model: "opus",
+            provider: "",
             task: "",
             calls: 1,
             input: 8,
@@ -278,6 +284,7 @@ fn children_aux_and_legacy_rows_are_counted_once_and_app_server_sessions_skipped
         &Usage {
             session: "parent",
             model: "gpt-6.2-astra",
+            provider: "",
             task: "",
             calls: 1,
             input: 1_000,
@@ -294,6 +301,7 @@ fn children_aux_and_legacy_rows_are_counted_once_and_app_server_sessions_skipped
         &Usage {
             session: "child",
             model: "sonnet",
+            provider: "",
             task: "",
             calls: 1,
             input: 200,
@@ -311,6 +319,7 @@ fn children_aux_and_legacy_rows_are_counted_once_and_app_server_sessions_skipped
         &Usage {
             session: "parent",
             model: "gpt-6.2-astra",
+            provider: "",
             task: "title_generation",
             calls: 1,
             input: 50,
@@ -343,6 +352,7 @@ fn children_aux_and_legacy_rows_are_counted_once_and_app_server_sessions_skipped
         &Usage {
             session: "app-server",
             model: "gpt-6.2-astra",
+            provider: "",
             task: "",
             calls: 1,
             input: 777_777,
@@ -400,6 +410,7 @@ fn baseline_survives_retention_purge_and_old_activity_is_not_inserted() {
         &Usage {
             session: "old",
             model: "opus",
+            provider: "",
             task: "",
             calls: 1,
             input: 100,
@@ -415,9 +426,9 @@ fn baseline_survives_retention_purge_and_old_activity_is_not_inserted() {
     let after_t0 = ((T0 + 1.0) * 1000.0) as i64;
 
     // 컷오프 이전 활동은 넣지 않지만 기준점은 옮긴다.
-    let buckets = read_buckets(&path, 0.0).expect("read");
+    let read = read_buckets(&path, 0.0, &HashSet::new()).expect("read");
     assert_eq!(
-        persist_buckets(&local, &buckets, after_t0).expect("persist"),
+        persist_buckets(&local, &read, after_t0).expect("persist"),
         0
     );
     assert_eq!(totals(&local).0, 0);
@@ -428,6 +439,7 @@ fn baseline_survives_retention_purge_and_old_activity_is_not_inserted() {
         &Usage {
             session: "old",
             model: "opus",
+            provider: "",
             task: "",
             calls: 1,
             input: 40,
@@ -464,6 +476,7 @@ fn delta_is_split_per_api_call_so_long_context_rate_is_not_misapplied() {
         &Usage {
             session: "astra",
             model: "gpt-6.2-astra",
+            provider: "",
             task: "",
             calls: 3,
             input: 600_000,
@@ -502,6 +515,7 @@ fn read_only_poll_works_while_hermes_holds_a_write_transaction_and_without_wal_f
             &Usage {
                 session: "s",
                 model: "sonnet",
+                provider: "",
                 task: "",
                 calls: 1,
                 input: 356,
@@ -531,7 +545,7 @@ fn read_only_poll_works_while_hermes_holds_a_write_transaction_and_without_wal_f
             [],
         )
         .unwrap();
-    assert!(read_buckets(&path, 0.0).is_ok());
+    assert!(read_buckets(&path, 0.0, &HashSet::new()).is_ok());
     hermes.execute_batch("COMMIT").unwrap();
     drop(hermes);
 
@@ -544,5 +558,368 @@ fn missing_state_db_is_not_an_error() {
     let local = local_db();
     assert_eq!(poll_once(&dir.join("state.db"), &local, 0), Ok(0));
     assert_eq!(SOURCE, "hermes");
+    fs::remove_dir_all(&dir).expect("remove fixture directory");
+}
+
+fn usage<'a>(session: &'a str, model: &'a str, provider: &'a str, task: &'a str) -> Usage<'a> {
+    Usage {
+        session,
+        model,
+        provider,
+        task,
+        calls: 1,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        reasoning: 0,
+        last_seen: T0,
+    }
+}
+
+fn sum_by(conn: &Connection, sql: &str) -> Vec<(String, i64)> {
+    conn.prepare(sql)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+const CLAUDE_POOL: &str = "claude-subscription-directsdk-experimental";
+
+#[test]
+fn claude_pool_cache_writes_are_1h_and_survive_recalc() {
+    let dir = temp_dir("cache-ttl");
+    let path = dir.join("state.db");
+    let hermes = create_hermes_db(&path);
+    // 2026-12-01 실측 행: Hermes provider_cost_api 금액 $0.065932 = 1h(입력 2배) 계산.
+    add_session(&hermes, "pool", "sonnet", None, None);
+    hermes
+        .execute(
+            "UPDATE sessions SET prompt_cache_clock = '{\"tier\":\"1h\"}' WHERE id = 'pool'",
+            [],
+        )
+        .unwrap();
+    record(
+        &hermes,
+        &Usage {
+            input: 356,
+            output: 8,
+            cache_write: 16_285,
+            ..usage("pool", "sonnet", CLAUDE_POOL, "")
+        },
+        false,
+    );
+    // 위임 자식: directsdk 가 5m TTL 을 주고 세션 clock 도 5m.
+    add_session(&hermes, "child5m", "sonnet", Some("pool"), None);
+    hermes
+        .execute(
+            "UPDATE sessions SET prompt_cache_clock = '{\"tier\":\"5m\"}' WHERE id = 'child5m'",
+            [],
+        )
+        .unwrap();
+    record(
+        &hermes,
+        &Usage {
+            cache_write: 1_000_000,
+            ..usage("child5m", "sonnet", CLAUDE_POOL, "")
+        },
+        false,
+    );
+    // codex-lb 등 다른 provider 는 TTL 을 모르니 5m 관례.
+    add_session(&hermes, "lb", "gpt-6.2-astra", None, None);
+    record(
+        &hermes,
+        &Usage {
+            cache_write: 100_000,
+            ..usage("lb", "gpt-6.2-astra", "custom", "")
+        },
+        false,
+    );
+    let local = local_db();
+    poll_once(&path, &local, 0).expect("poll");
+
+    let cost_of = |conn: &Connection, sid: &str| -> (f64, i64, i64) {
+        conn.query_row(
+            "SELECT SUM(cost_usd), SUM(cache_write_5m), SUM(cache_write_1h)
+             FROM usage_events WHERE session_id = ?1",
+            params![sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let (pool, pool_5m, pool_1h) = cost_of(&local, "pool");
+    assert!((pool - 0.065932).abs() < 1e-9, "pool cost={pool}");
+    assert_eq!((pool_5m, pool_1h), (0, 16_285));
+    let (child, _, child_1h) = cost_of(&local, "child5m");
+    assert!((child - 2.0 * 1.25).abs() < 1e-9, "child cost={child}");
+    assert_eq!(child_1h, 0);
+    let (lb, _, lb_1h) = cost_of(&local, "lb");
+    assert!((lb - 0.8 * 1.25).abs() < 1e-9, "lb cost={lb}");
+    assert_eq!(lb_1h, 0);
+
+    // 단가표 지문이 바뀐 첫 기동처럼 전 행을 재계산해도 값이 같다.
+    let before: f64 = local
+        .query_row("SELECT SUM(cost_usd) FROM usage_events", [], |r| r.get(0))
+        .unwrap();
+    local
+        .execute(
+            "DELETE FROM sync_state WHERE key = ?1",
+            params![crate::db::PRICING_FINGERPRINT],
+        )
+        .unwrap();
+    crate::db::migrate(&local).expect("migrate with recalc");
+    let after: f64 = local
+        .query_row("SELECT SUM(cost_usd) FROM usage_events", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        (before - after).abs() < 1e-9,
+        "before={before} after={after}"
+    );
+
+    drop(hermes);
+    fs::remove_dir_all(&dir).expect("remove fixture directory");
+}
+
+#[test]
+fn model_switch_residual_shrink_unknown_and_zero_call_rows() {
+    let dir = temp_dir("edge");
+    let path = dir.join("state.db");
+    let hermes = create_hermes_db(&path);
+    // (a) 세션 중 /model 전환: 모델별 버킷과 모델별 저장 모델.
+    add_session(&hermes, "switch", "opus", None, None);
+    record(
+        &hermes,
+        &Usage {
+            input: 100,
+            ..usage("switch", "opus", CLAUDE_POOL, "")
+        },
+        false,
+    );
+    record(
+        &hermes,
+        &Usage {
+            input: 30,
+            last_seen: T0 + 5.0,
+            ..usage("switch", "sonnet", CLAUDE_POOL, "")
+        },
+        false,
+    );
+    // (b) sessions 카운터가 session_model_usage 합보다 크면 usage 합만 센다.
+    add_session(&hermes, "residual", "gpt-6.2-astra", None, None);
+    record(
+        &hermes,
+        &Usage {
+            input: 500,
+            ..usage("residual", "gpt-6.2-astra", "custom", "")
+        },
+        false,
+    );
+    hermes
+        .execute(
+            "UPDATE sessions SET input_tokens = input_tokens + 9999 WHERE id = 'residual'",
+            [],
+        )
+        .unwrap();
+    // (d) 단가표에 없는 모델: 비용 0, 모델 이름은 그대로 보인다.
+    add_session(&hermes, "glm", "glm-4.6", None, None);
+    record(
+        &hermes,
+        &Usage {
+            input: 70,
+            ..usage("glm", "glm-4.6", "zai", "")
+        },
+        false,
+    );
+    // (e) api_call_count 0 인데 토큰은 있는 행(실측 gpt-5.4|openai-codex): 정확히 한 행.
+    add_session(&hermes, "zero", "gpt-5.4", None, None);
+    record(
+        &hermes,
+        &Usage {
+            calls: 0,
+            input: 9_013,
+            output: 33,
+            ..usage("zero", "gpt-5.4", "openai-codex", "")
+        },
+        false,
+    );
+    let local = local_db();
+    poll_once(&path, &local, 0).expect("poll");
+
+    assert_eq!(
+        sum_by(
+            &local,
+            "SELECT model, SUM(input_tokens) FROM usage_events
+             WHERE session_id = 'switch' GROUP BY model ORDER BY model"
+        ),
+        vec![
+            ("claude-opus-5-5".into(), 100),
+            ("claude-sonnet-5-5".into(), 30)
+        ]
+    );
+    assert_eq!(
+        sum_by(
+            &local,
+            "SELECT session_id, SUM(input_tokens) FROM usage_events
+             WHERE session_id = 'residual' GROUP BY session_id"
+        ),
+        vec![("residual".into(), 500)]
+    );
+    let (model, cost): (String, f64) = local
+        .query_row(
+            "SELECT model, SUM(cost_usd) FROM usage_events WHERE session_id = 'glm'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((model.as_str(), cost), ("glm-4.6", 0.0));
+    let zero: (i64, i64) = local
+        .query_row(
+            "SELECT COUNT(*), SUM(input_tokens) FROM usage_events WHERE session_id = 'zero'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(zero, (1, 9_013));
+
+    drop(hermes);
+    fs::remove_dir_all(&dir).expect("remove fixture directory");
+}
+
+#[test]
+fn counters_that_shrink_then_regrow_count_growth_and_are_not_dropped() {
+    let dir = temp_dir("shrink");
+    let path = dir.join("state.db");
+    let hermes = create_hermes_db(&path);
+    add_session(&hermes, "s", "gpt-6.2-astra", None, None);
+    record(
+        &hermes,
+        &Usage {
+            input: 100,
+            ..usage("s", "gpt-6.2-astra", "custom", "")
+        },
+        false,
+    );
+    let local = local_db();
+    assert_eq!(poll_once(&path, &local, 0).expect("first"), 1);
+
+    // 누적값이 줄면 아무것도 넣지 않고 기준점만 낮춘다.
+    hermes
+        .execute(
+            "UPDATE session_model_usage SET input_tokens = 50, api_call_count = 0 WHERE session_id = 's'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(poll_once(&path, &local, 0).expect("shrink"), 0);
+    assert_eq!(totals(&local).1, 100);
+
+    // 예전과 같은 누적값(100/1콜)으로 다시 자라도 증가분이 조용히 버려지지 않는다.
+    hermes
+        .execute(
+            "UPDATE session_model_usage SET input_tokens = 100, api_call_count = 1 WHERE session_id = 's'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(poll_once(&path, &local, 0).expect("regrow"), 1);
+    assert_eq!(totals(&local).1, 150);
+
+    drop(hermes);
+    fs::remove_dir_all(&dir).expect("remove fixture directory");
+}
+
+#[test]
+fn app_server_exclusion_is_sticky_and_keeps_auxiliary_rows() {
+    let dir = temp_dir("app-server");
+    let path = dir.join("state.db");
+    let hermes = create_hermes_db(&path);
+    add_session(
+        &hermes,
+        "codex",
+        "gpt-6.2-astra",
+        None,
+        Some(r#"{"codex_thread_id":"thr_1"}"#),
+    );
+    record(
+        &hermes,
+        &Usage {
+            input: 777_777,
+            ..usage("codex", "gpt-6.2-astra", "openai-codex", "")
+        },
+        false,
+    );
+    // app-server 부모의 background review 는 codex_responses 직접 호출 → rollout 에 없다.
+    record(
+        &hermes,
+        &Usage {
+            input: 40,
+            ..usage(
+                "codex",
+                "gpt-6.2-astra",
+                "openai-codex",
+                "background_review",
+            )
+        },
+        true,
+    );
+    // thread id 없이 prompt_cache_clock 의 reason 으로만 보이는 세션도 app-server 로 본다.
+    add_session(&hermes, "clock", "gpt-6.2-astra", None, None);
+    hermes
+        .execute(
+            "UPDATE sessions SET prompt_cache_clock = '{\"reason\":\"codex_app_server\"}' WHERE id = 'clock'",
+            [],
+        )
+        .unwrap();
+    record(
+        &hermes,
+        &Usage {
+            input: 555,
+            ..usage("clock", "gpt-6.2-astra", "openai-codex", "")
+        },
+        false,
+    );
+    let local = local_db();
+    poll_once(&path, &local, 0).expect("first poll");
+    assert_eq!(
+        totals(&local).1,
+        40,
+        "본 루프는 rollout 쪽, 보조 호출만 Hermes 쪽"
+    );
+
+    // resume 실패처럼 표시 키가 지워진 채 본 루프 토큰이 늘어도 계속 뺀다.
+    hermes
+        .execute(
+            "UPDATE sessions SET model_config = '{}', prompt_cache_clock = NULL",
+            [],
+        )
+        .unwrap();
+    record(
+        &hermes,
+        &Usage {
+            input: 1_000,
+            last_seen: T0 + 60.0,
+            ..usage("codex", "gpt-6.2-astra", "openai-codex", "")
+        },
+        false,
+    );
+    record(
+        &hermes,
+        &Usage {
+            input: 2,
+            last_seen: T0 + 61.0,
+            ..usage("codex", "gpt-6.2-astra", "openai-codex", "title_generation")
+        },
+        true,
+    );
+    poll_once(&path, &local, 0).expect("second poll");
+    assert_eq!(totals(&local).1, 42);
+    let sticky: i64 = local
+        .query_row("SELECT COUNT(*) FROM hermes_codex_sessions", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sticky, 2);
+
+    drop(hermes);
     fs::remove_dir_all(&dir).expect("remove fixture directory");
 }

@@ -110,6 +110,51 @@ describe("mergeSummaries", () => {
   });
 });
 
+describe("mergeSummaries with Hermes", () => {
+  it("통합 합계에 Hermes를 더하고 같은 모델은 Claude Code 행과 합친다", () => {
+    const hermes: Summary = {
+      total_input_tokens: 7,
+      total_output_tokens: 3,
+      total_cache_read: 11,
+      total_cache_write: 13,
+      total_cost_usd: 0.25,
+      total_cost_krw: 345,
+      message_count: 4,
+      session_count: 1,
+      by_source: [{ source: "hermes", input_tokens: 7, output_tokens: 3, cost_usd: 0.25 }],
+      by_model: [
+        {
+          model: "claude-opus-4-7",
+          input_tokens: 7,
+          output_tokens: 3,
+          cache_read: 11,
+          cache_write: 13,
+          cost_usd: 0.25,
+        },
+      ],
+    };
+
+    const merged = mergeSummaries([CLAUDE_SUMMARY, CODEX_SUMMARY, hermes]);
+
+    expect(merged).toMatchObject({
+      total_input_tokens: 157,
+      total_output_tokens: 33,
+      total_cache_read: 461,
+      total_cache_write: 53,
+      total_cost_usd: 2.25,
+      total_cost_krw: 3_105,
+      message_count: 9,
+      session_count: 4,
+    });
+    expect(merged.by_source.map((item) => item.source)).toEqual(["claude", "codex", "hermes"]);
+    expect(merged.by_model.find((item) => item.model === "claude-opus-4-7")).toMatchObject({
+      input_tokens: 107,
+      cache_write: 53,
+      cost_usd: 1.75,
+    });
+  });
+});
+
 describe("selectForScope", () => {
   it("통합은 두 source를 결합하고 개별 scope는 하나만 고른다", () => {
     const pair = { claude: ["claude"], codex: ["codex"] };

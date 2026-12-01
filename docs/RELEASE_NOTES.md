@@ -10,9 +10,11 @@
 - `CLAUDE_CONFIG_DIR`로 계정을 나눠 쓰는 Claude Code 폴더(`~/.claude-sub`, `~/.claude-work` 등 `~/.claude-*/projects`)의 로그도 수집합니다. 이전에는 `~/.claude/projects`만 읽었습니다. 앱 실행 뒤 새로 생긴 폴더는 5분 주기 재스캔 때 찾아 실시간 감시에 추가합니다. 심볼릭 링크로 같은 폴더를 가리키면 한 번만 읽습니다.
 - Hermes Agent 사용량(`~/.hermes/state.db`)을 새 소스 `hermes`로 수집합니다. 60초마다 읽기 전용으로 확인하고, 세션 누적값의 증가분만 기록해 중복 집계하지 않습니다. 대시보드에서는 "통합"에만 포함되고 Claude, Codex 개별 화면에는 포함되지 않습니다.
   - Hermes가 저장하는 모델 별칭 `opus`, `sonnet`, `haiku`, `fable`은 각각 `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` 단가로 계산합니다.
-  - Hermes의 Claude 구독 세션은 Claude Code 로그를 남기지 않고, Hermes의 `codex app-server` 세션은 Codex 로그로 이미 수집되므로 Hermes 쪽에서 제외합니다.
+  - Hermes의 Claude 구독 세션은 Claude Code 로그를 남기지 않으므로 Hermes 쪽에서만 셉니다.
+  - Hermes의 `codex app-server` 세션은 본 대화 호출이 Codex 로그로 이미 수집되므로 Hermes 쪽에서 제외하고, Codex 로그에 없는 보조 호출(제목 생성, 대화 압축, background review)만 Hermes 쪽에서 셉니다. 한 번 app-server 세션으로 확인되면 이후에도 계속 제외합니다.
+  - Hermes의 Claude 구독 세션 캐시 쓰기는 1시간 캐시 요율(입력 단가의 2배)로 계산합니다. Hermes가 state.db에 기록한 금액과 같은 기준입니다. 다른 공급자(codex-lb 등)는 캐시 TTL 정보가 없어 5분 요율(1.25배)로 계산합니다.
 - 업데이트 후 첫 실행 때 보존 기간(이번 달과 직전 2개월) 안의 위 기록이 추가되고 사내 집계로 업로드됩니다.
-- Hermes 세션은 첫 확인 때 그때까지의 누적값 전체가 세션의 마지막 활동 시각 하루에 기록됩니다. 오래 이어진 세션이 있으면 그날 비용이 한 번 크게 늘어 보일 수 있습니다.
+- Hermes 세션은 첫 확인 때 그때까지의 누적값 전체가 세션의 마지막 활동 시각 하루에 기록됩니다. 오래 이어진 세션이 있으면 그날 비용이 한 번 크게 늘어 보일 수 있습니다. 앱이 꺼져 있던 동안 쌓인 Hermes 사용량도 다음 확인 때 각 세션의 마지막 활동 시각으로 기록됩니다. Hermes가 호출별 시각을 남기지 않기 때문이며, 중복 집계는 아닙니다.
 
 ## v0.9.11 (2026-11-18)
 
