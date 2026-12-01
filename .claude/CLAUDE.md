@@ -334,11 +334,14 @@ bash scripts/release.sh
 ## 7. 데이터 흐름 (요약)
 
 ```
-~/.claude/projects/**/*.jsonl, ~/.codex/sessions/**/*.jsonl,
+~/.claude/projects/**/*.jsonl, ~/.claude-*/projects/**/*.jsonl (CLAUDE_CONFIG_DIR 계정 폴더),
+~/.codex/sessions/**/*.jsonl,
 <resolved Codex account home>/sessions/**/*.jsonl (기본 홈과 다를 때),
 ~/.gemini/**
   ↓ (watcher.rs: notify crate)
 parser.rs → parser/{claude,codex,opencode}.rs → usage_events table (SQLite)
+
+~/.hermes/state.db (읽기 전용, 60초 폴링) → hermes.rs → usage_events (source="hermes", 누적 증가분만)
   ↓ get_summary (summary.rs) / get_timeseries / get_heatmap / get_top_* (commands.rs)
 React (useUsage.ts) → Dashboard / MCP / Plugins
   ↓ (5분 주기 + 사용량 변경 이벤트·팝오버 표시(window-shown, 60초 throttle 공유) + 수동 sync)
@@ -355,6 +358,16 @@ AccountLimits 페이지 (/limits — 계정별 잔여/리셋, Fable 잔여순)
 
 Codex 토큰 사용량은 기본 `~/.codex`와 한도 조회용으로 선택된 계정 홈이 다르면 두 세션 경로를
 모두 집계한다. 계정 한도·계정 식별은 선택된 계정 홈만 사용한다.
+
+Claude Code 로그는 `~/.claude/projects` 와 `~/.claude-*/projects` 를 모두 읽는다(기동과 5분 재스캔 때
+다시 찾고, 새 폴더는 실시간 감시에 추가). 실제 경로 기준으로 한 번씩만 걷는다(심볼릭 링크 중복 제외).
+
+Hermes Agent 는 `session_model_usage`(보조 호출 포함 정본)의 (세션, 모델)별 누적값과
+`hermes_baselines`(로컬 기준점, purge 대상 아님)의 차이만 API 호출 수로 나눈 행으로 넣는다.
+행을 덮어쓰지 않는 이유는 증분 sync 의 MAX(id) 워터마크. Claude 구독 풀 세션은
+`--no-session-persistence` 라 Claude Code 로그와 겹치지 않고, `codex app-server` 세션
+(`model_config.codex_thread_id`)은 Codex rollout 으로 이미 수집되므로 제외한다. 대시보드는 "통합"에만
+포함한다. 근거와 한계는 `hermes.rs` 상단 주석.
 
 로컬·원격 모두 **보존기간 2개월**(이번 달 + 직전 2개 달력 월). 로컬은 `retention.rs` 의
 백그라운드 purge, 원격은 `purge_old_usage()`(pg_cron). 상세는 §6.14.
