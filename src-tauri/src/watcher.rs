@@ -26,6 +26,9 @@ struct WatchState {
     files: Arc<Mutex<HashMap<PathBuf, FileState>>>,
     last_emit: LastEmit,
     processing: Arc<Mutex<()>>,
+    /// 발견한 Claude Code projects 폴더(원래 경로 + 실제 경로). source·project 판정용이라
+    /// 기동과 주기 재스캔 때 다시 채운다.
+    claude_roots: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 /// usage-updated emit 최소 간격 — 활발한 CLI 사용 시 초당 수십 modify 이벤트가 와도
@@ -33,12 +36,12 @@ struct WatchState {
 const EMIT_THROTTLE: Duration = Duration::from_millis(1500);
 
 /// 안전망 주기 재스캔 간격 — 장기 무재시작 실행에서 라이브 notify 가 놓친 파일과
-/// 기동 뒤 생긴 계정 홈(orca 등)을 이 주기로 흡수한다. sleep-first 라 첫 재스캔은
+/// 기동 뒤 생긴 계정 홈(orca, 새 ~/.claude-* 폴더 등)을 이 주기로 흡수한다. sleep-first 라 첫 재스캔은
 /// T+RESCAN_INTERVAL (startup catch-up 과 중복 스캔 없음).
 const RESCAN_INTERVAL: Duration = Duration::from_secs(300);
 
 pub struct FileWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: Arc<Mutex<RecommendedWatcher>>,
 }
 
 impl FileWatcher {
@@ -52,6 +55,7 @@ impl FileWatcher {
                     .unwrap_or_else(Instant::now),
             )),
             processing: Arc::new(Mutex::new(())),
+            claude_roots: Arc::new(Mutex::new(claude_roots(&home_dir()))),
         };
         let state_c = state.clone();
         let app_c = app.clone();
@@ -70,13 +74,24 @@ impl FileWatcher {
             }
         })?;
 
-        let mut existing_dirs: Vec<PathBuf> = Vec::new();
-        for dir in watch_dirs() {
-            if dir.exists() {
-                watcher.watch(&dir, RecursiveMode::Recursive)?;
-                existing_dirs.push(dir);
+        let existing_dirs = dedupe_dirs(watch_dirs());
+        // 폴더 하나의 watch 실패로 기동 전체(재스캔·Hermes 폴링 포함)가 멈추지 않게 폴더별로
+        // 로그만 남긴다. 실패한 폴더는 watched 에 넣지 않아 재스캔이 다시 watch 를 시도하고,
+        // 그 사이에도 캐치업과 주기 재스캔이 파일을 읽는다.
+        let mut watched_at_start: HashSet<PathBuf> = HashSet::new();
+        for dir in &existing_dirs {
+            match watcher.watch(dir, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    watched_at_start.insert(dir.clone());
+                }
+                Err(e) => eprintln!(
+                    "[watcher] watch {} failed at startup; rescan will retry: {e}",
+                    dir.display()
+                ),
             }
         }
+        // 재스캔 스레드가 기동 뒤 생긴 폴더를 추가로 watch 할 수 있도록 공유한다.
+        let watcher = Arc::new(Mutex::new(watcher));
 
         // 기존 파일 캐치업 파싱은 백그라운드 스레드로 — setup(메인 스레드)에서 동기로
         // 돌리면 백로그가 큰 재기동(헤비 유저 kill 후 등)에서 수 분간 창이 안 뜬다
@@ -100,18 +115,20 @@ impl FileWatcher {
         // OnceLock)가 장기 무재시작 실행에서 드리프트하는 것을 덮는다. 매 주기 계정 홈을
         // fresh 재해석해 기동 뒤 생긴 홈(orca 등)까지 흡수하고, WatchState(offset 맵)를
         // 라이브 watcher 와 공유하므로 이미 파싱한 파일은 file_len==offset 조기반환(재파싱 0).
-        // 이 스레드가 조용히 죽으면 orca 는 유일 수집 경로를 잃으므로(동적 re-watch 없음)
-        // 사이클을 catch_unwind 로 감싸 한 사이클 패닉에 루프를 지킨다.
+        // 처음 보는 폴더는 이 스레드가 라이브 watcher 에 추가로 건다. 이 스레드가 조용히 죽으면
+        // 기동 뒤 생긴 폴더는 수집 경로를 잃으므로 사이클을 catch_unwind 로 감싸 한 사이클
+        // 패닉에 루프를 지킨다.
         let state_rescan = state.clone();
         let app_rescan = app.clone();
+        let watcher_rescan = watcher.clone();
         let spawned_rescan = std::thread::Builder::new()
             .name("rescan-parse".into())
             .spawn(move || {
-                let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+                let mut seen_dirs = watched_at_start;
                 loop {
                     std::thread::sleep(RESCAN_INTERVAL);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        rescan_once(&state_rescan, &app_rescan, &mut seen_dirs);
+                        rescan_once(&state_rescan, &app_rescan, &mut seen_dirs, &watcher_rescan);
                     }));
                     if outcome.is_err() {
                         eprintln!("[watcher] rescan cycle panicked; loop continues");
@@ -120,6 +137,29 @@ impl FileWatcher {
             });
         if let Err(e) = spawned_rescan {
             eprintln!("[watcher] rescan thread spawn failed: {e}");
+        }
+
+        // Hermes Agent 는 JSONL 이 없어 notify 대상이 아니다 — state.db 를 주기 폴링한다.
+        // 첫 폴링은 기동 직후(백그라운드), 이후 hermes::POLL_INTERVAL 마다. 재스캔(5분)보다
+        // 짧은 주기라 재스캔에서 따로 부르지 않는다.
+        let state_hermes = state.clone();
+        let app_hermes = app.clone();
+        let spawned_hermes = std::thread::Builder::new()
+            .name("hermes-poll".into())
+            .spawn(move || {
+                let mut last_error: Option<String> = None;
+                loop {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hermes_poll_cycle(&state_hermes, &app_hermes, &mut last_error);
+                    }));
+                    if outcome.is_err() {
+                        eprintln!("[hermes] poll cycle panicked; loop continues");
+                    }
+                    std::thread::sleep(crate::hermes::POLL_INTERVAL);
+                }
+            });
+        if let Err(e) = spawned_hermes {
+            eprintln!("[hermes] poll thread spawn failed: {e}");
         }
 
         Ok(FileWatcher { _watcher: watcher })
@@ -151,10 +191,8 @@ fn watch_dirs() -> Vec<PathBuf> {
 fn watch_dirs_for(home: &Path, codex_home: &Path) -> Vec<PathBuf> {
     let default_codex_sessions = home.join(".codex").join("sessions");
     let account_codex_sessions = codex_home.join("sessions");
-    let mut dirs = vec![
-        home.join(".claude").join("projects"),
-        default_codex_sessions.clone(),
-    ];
+    let mut dirs = claude_project_dirs(home);
+    dirs.push(default_codex_sessions.clone());
     if account_codex_sessions != default_codex_sessions {
         dirs.push(account_codex_sessions);
     }
@@ -174,6 +212,72 @@ fn watch_dirs_for(home: &Path, codex_home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Claude Code 로그 폴더 전부 — 기본 `~/.claude/projects` 와, `CLAUDE_CONFIG_DIR` 로 계정을
+/// 나눠 쓰는 `~/.claude-*/projects`(예: `.claude-sub`, `.claude-work`). 기본 폴더는 없어도
+/// 목록에 두고(호출부가 exists 로 거름), 추가 폴더는 projects 가 있는 것만 이름순으로 넣는다.
+fn claude_project_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".claude").join("projects")];
+    let mut extra: Vec<PathBuf> = match fs::read_dir(home) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".claude-"))
+            })
+            .map(|entry| entry.path().join("projects"))
+            .filter(|projects| projects.is_dir())
+            .collect(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "[watcher] cannot list {} for Claude dirs: {e}",
+                    home.display()
+                );
+            }
+            Vec::new()
+        }
+    };
+    extra.sort();
+    dirs.extend(extra);
+    dirs
+}
+
+/// source·project 판정용 Claude 루트 — 각 projects 폴더의 원래 경로와 실제 경로(심볼릭 링크
+/// 해제). notify 가 실제 경로로 보고해도, 걷기가 원래 경로로 시작해도 같은 루트로 잡힌다.
+fn claude_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for dir in claude_project_dirs(home) {
+        if let Ok(canonical) = fs::canonicalize(&dir) {
+            if canonical != dir {
+                roots.push(canonical);
+            }
+        }
+        roots.push(dir);
+    }
+    roots
+}
+
+/// 존재하는 폴더만 실제 경로 기준으로 한 번씩 남긴다. 심볼릭 링크로 같은 폴더를 가리키거나
+/// 다른 감시 폴더 안에 들어 있는 폴더는 빼서 같은 JSONL 을 두 번 걷지 않는다(DB 의
+/// message_id dedup 이 있어도 파싱·감시 비용이 두 배가 된다). 남는 항목은 처음 나온 원래 경로.
+fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new(); // (원래 경로, 실제 경로)
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if kept.iter().any(|(_, seen)| canonical.starts_with(seen)) {
+            continue;
+        }
+        kept.retain(|(_, seen)| !seen.starts_with(&canonical));
+        kept.push((dir, canonical));
+    }
+    kept.into_iter().map(|(dir, _)| dir).collect()
+}
+
 fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -191,17 +295,70 @@ fn process_existing_files(dir: &Path, state: &WatchState, app: &AppHandle) {
 /// watch 대상을 다시 걸고 신규/증분 파일을 파싱한다. `codex_home()` OnceLock 은 계정
 /// 한도 전용이라 여기서 건드리지 않는다. 처음 보는 홈은 진단용으로 1회만 로그한다
 /// (`seen_dirs` 는 rescan 스레드-로컬 누적).
-fn rescan_once(state: &WatchState, app: &AppHandle, seen_dirs: &mut HashSet<PathBuf>) {
+fn rescan_once(
+    state: &WatchState,
+    app: &AppHandle,
+    seen_dirs: &mut HashSet<PathBuf>,
+    watcher: &Mutex<RecommendedWatcher>,
+) {
     let home = home_dir();
     let codex_home = crate::codex_home::resolve_current_codex_home();
-    for dir in watch_dirs_for(&home, &codex_home) {
-        if !dir.exists() {
-            continue;
-        }
-        if seen_dirs.insert(dir.clone()) {
+    *state.claude_roots.lock().unwrap_or_else(|e| e.into_inner()) = claude_roots(&home);
+    for (dir, is_new) in rescan_dirs(&home, &codex_home, seen_dirs) {
+        if is_new {
+            // 기동 뒤 생긴 폴더(새 Claude 계정 폴더, orca 홈)도 실시간 감시에 건다.
             eprintln!("[watcher] rescan tracking dir: {}", dir.display());
+            let mut live = watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = live.watch(&dir, RecursiveMode::Recursive) {
+                eprintln!(
+                    "[watcher] watch {} failed; periodic rescan still covers it: {e}",
+                    dir.display()
+                );
+            }
         }
         process_existing_files(&dir, state, app);
+    }
+}
+
+/// 재스캔 대상 폴더와, 이번에 처음 보는 폴더인지(실시간 감시를 새로 걸어야 하는지).
+/// AppHandle 없이 테스트할 수 있게 rescan_once 에서 분리했다.
+fn rescan_dirs(
+    home: &Path,
+    codex_home: &Path,
+    seen_dirs: &mut HashSet<PathBuf>,
+) -> Vec<(PathBuf, bool)> {
+    dedupe_dirs(watch_dirs_for(home, codex_home))
+        .into_iter()
+        .map(|dir| {
+            let is_new = seen_dirs.insert(dir.clone());
+            (dir, is_new)
+        })
+        .collect()
+}
+
+/// Hermes state.db 1회 폴링. state.db 가 없으면(미설치) 조용히 넘어간다.
+/// 같은 오류는 바뀔 때만 로그한다(60초마다 같은 줄 반복 방지).
+fn hermes_poll_cycle(state: &WatchState, app: &AppHandle, last_error: &mut Option<String>) {
+    let path = crate::hermes::state_db_path(&home_dir());
+    if !path.exists() {
+        return;
+    }
+    let result = db::open()
+        .map_err(|e| format!("database open failed: {e}"))
+        .and_then(|conn| crate::hermes::poll_once(&path, &conn, crate::retention::cutoff_ms()));
+    match result {
+        Ok(inserted) => {
+            *last_error = None;
+            if inserted > 0 {
+                notify_change(app, &state.last_emit);
+            }
+        }
+        Err(error) => {
+            if last_error.as_deref() != Some(error.as_str()) {
+                eprintln!("[hermes] poll failed: {error}");
+            }
+            *last_error = Some(error);
+        }
     }
 }
 
@@ -255,8 +412,13 @@ fn process_file(path: &Path, state: &WatchState, app: &AppHandle) {
     // Prepend any leftover from previous read
     let full_text = file_state.buffer + &new_text;
 
-    let source = detect_source(path);
-    let project = extract_project(path);
+    let claude_roots = state
+        .claude_roots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let source = detect_source(path, &claude_roots);
+    let project = extract_project_for(path, &claude_roots);
     let session_id = extract_session_id(path);
 
     let (events, calls, leftover) = parser::parse_jsonl_chunk(
@@ -334,7 +496,12 @@ fn persist_since(
     Ok(())
 }
 
-fn detect_source(path: &Path) -> String {
+fn detect_source(path: &Path, claude_roots: &[PathBuf]) -> String {
+    // 발견한 Claude 루트 안이면 이름과 무관하게 claude — 심볼릭 링크 실제 경로에는
+    // `.claude` 문자열이 없을 수 있다.
+    if claude_roots.iter().any(|root| path.starts_with(root)) {
+        return "claude".to_owned();
+    }
     detect_source_for(path, &crate::codex_limits::codex_home().join("sessions"))
 }
 
@@ -358,11 +525,12 @@ fn detect_source_for(path: &Path, codex_sessions: &Path) -> String {
     }
 }
 
-/// Extracts project name from path (Claude Code: ~/.claude/projects/<project>/<session>.jsonl)
-fn extract_project(path: &Path) -> Option<String> {
-    let home = home_dir();
-    let base = home.join(".claude").join("projects");
-    let rel = path.strip_prefix(&base).ok()?;
+/// Extracts project name from path (Claude Code: <config dir>/projects/<project>/<session>.jsonl)
+/// for any discovered Claude root (~/.claude, ~/.claude-sub, ... and their symlink targets).
+fn extract_project_for(path: &Path, claude_roots: &[PathBuf]) -> Option<String> {
+    let rel = claude_roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok())?;
     rel.components()
         .next()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())

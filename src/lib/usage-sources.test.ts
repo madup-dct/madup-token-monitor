@@ -54,8 +54,8 @@ const CODEX_SUMMARY: Summary = {
 };
 
 describe("sourcesForScope", () => {
-  it("통합은 legacy Claude를 포함한 Claude 계열과 Codex만 포함한다", () => {
-    expect(sourcesForScope("combined")).toEqual(["claude", "claude-code", "codex"]);
+  it("통합은 legacy Claude를 포함한 Claude 계열, Codex, Hermes를 포함한다", () => {
+    expect(sourcesForScope("combined")).toEqual(["claude", "claude-code", "codex", "hermes"]);
   });
 
   it("개별 scope는 해당 provider 계열만 포함한다", () => {
@@ -65,9 +65,11 @@ describe("sourcesForScope", () => {
 });
 
 describe("matchesUsageScope", () => {
-  it("통합은 Claude 계열과 Codex만 포함한다", () => {
+  it("통합은 Claude 계열, Codex, Hermes만 포함한다", () => {
     expect(
-      ["claude", "claude-code", "codex"].every((source) => matchesUsageScope(source, "combined"))
+      ["claude", "claude-code", "codex", "hermes"].every((source) =>
+        matchesUsageScope(source, "combined")
+      )
     ).toBe(true);
     expect(matchesUsageScope("opencode", "combined")).toBe(false);
   });
@@ -76,6 +78,8 @@ describe("matchesUsageScope", () => {
     expect(matchesUsageScope("claude-code", "claude")).toBe(true);
     expect(matchesUsageScope("codex", "claude")).toBe(false);
     expect(matchesUsageScope("codex", "codex")).toBe(true);
+    expect(matchesUsageScope("hermes", "claude")).toBe(false);
+    expect(matchesUsageScope("hermes", "codex")).toBe(false);
   });
 });
 
@@ -103,6 +107,51 @@ describe("mergeSummaries", () => {
     });
     expect(merged.by_source.map((item) => item.source)).toEqual(["claude", "codex"]);
     expect(merged.by_model.map((item) => item.model)).toEqual(["claude-opus-4-7", "gpt-5.6-sol"]);
+  });
+});
+
+describe("mergeSummaries with Hermes", () => {
+  it("통합 합계에 Hermes를 더하고 같은 모델은 Claude Code 행과 합친다", () => {
+    const hermes: Summary = {
+      total_input_tokens: 7,
+      total_output_tokens: 3,
+      total_cache_read: 11,
+      total_cache_write: 13,
+      total_cost_usd: 0.25,
+      total_cost_krw: 345,
+      message_count: 4,
+      session_count: 1,
+      by_source: [{ source: "hermes", input_tokens: 7, output_tokens: 3, cost_usd: 0.25 }],
+      by_model: [
+        {
+          model: "claude-opus-4-7",
+          input_tokens: 7,
+          output_tokens: 3,
+          cache_read: 11,
+          cache_write: 13,
+          cost_usd: 0.25,
+        },
+      ],
+    };
+
+    const merged = mergeSummaries([CLAUDE_SUMMARY, CODEX_SUMMARY, hermes]);
+
+    expect(merged).toMatchObject({
+      total_input_tokens: 157,
+      total_output_tokens: 33,
+      total_cache_read: 461,
+      total_cache_write: 53,
+      total_cost_usd: 2.25,
+      total_cost_krw: 3_105,
+      message_count: 9,
+      session_count: 4,
+    });
+    expect(merged.by_source.map((item) => item.source)).toEqual(["claude", "codex", "hermes"]);
+    expect(merged.by_model.find((item) => item.model === "claude-opus-4-7")).toMatchObject({
+      input_tokens: 107,
+      cache_write: 53,
+      cost_usd: 1.75,
+    });
   });
 });
 

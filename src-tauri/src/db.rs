@@ -69,7 +69,23 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS uniq_tool_call
             ON tool_calls(source, ts, tool_name);
 
-        CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+        -- Hermes 세션 누적 카운터 중 이미 usage_events 로 옮긴 양 (hermes.rs 참고).
+        -- usage_events 와 달리 보존기간 purge 대상이 아니다: 오래 사는 gateway 세션의 옛 delta 가
+        -- purge 돼도 기준점이 남아 있어야 같은 토큰을 오늘 날짜로 다시 넣지 않는다.
+        CREATE TABLE IF NOT EXISTS hermes_baselines (
+            key           TEXT PRIMARY KEY,
+            input_tokens  INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            cache_read    INTEGER NOT NULL,
+            cache_write   INTEGER NOT NULL,
+            api_calls     INTEGER NOT NULL
+        );
+
+        -- codex app-server 로 한 번이라도 보인 Hermes 세션 (hermes.rs 참고). 표시 키가 나중에
+        -- 지워져도 본 루프 토큰을 Codex rollout 과 두 번 세지 않도록 영구 기록한다.
+        CREATE TABLE IF NOT EXISTS hermes_codex_sessions (session_id TEXT PRIMARY KEY);",
     )?;
 
     // 기존 DB의 누락된 컬럼 추가 (idempotent)

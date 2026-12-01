@@ -1,4 +1,7 @@
-use super::{detect_source_for, persist_since, reset_if_truncated, watch_dirs_for, FileState};
+use super::{
+    claude_roots, dedupe_dirs, detect_source, detect_source_for, extract_project_for,
+    persist_since, rescan_dirs, reset_if_truncated, watch_dirs_for, FileState,
+};
 use crate::models::{ToolCall, UsageEvent};
 use std::path::Path;
 
@@ -135,4 +138,163 @@ fn persist_skips_events_older_than_retention_cutoff() {
         .query_row("SELECT MIN(ts) FROM usage_events", [], |r| r.get(0))
         .unwrap();
     assert_eq!(oldest, cutoff);
+}
+
+fn temp_home(name: &str) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("watcher-{name}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("create fixture home");
+    home
+}
+
+#[test]
+fn every_claude_config_dir_with_projects_is_watched() {
+    // Given: CLAUDE_CONFIG_DIR 로 계정을 나눠 쓰는 홈 (~/.claude-sub 에만 로그가 쌓이는 상태 포함).
+    let home = temp_home("claude-dirs");
+    for dir in [
+        ".claude/projects",
+        ".claude-sub/projects/-Users-me-repo",
+        ".claude-work/projects",
+        ".claude-acct4",
+    ] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    let codex_home = home.join(".codex");
+
+    // When
+    let dirs = dedupe_dirs(watch_dirs_for(&home, &codex_home));
+
+    // Then: projects 가 있는 모든 Claude 설정 폴더, projects 없는 폴더·파일은 제외.
+    assert!(dirs.contains(&home.join(".claude/projects")));
+    assert!(dirs.contains(&home.join(".claude-sub/projects")));
+    assert!(dirs.contains(&home.join(".claude-work/projects")));
+    assert!(!dirs
+        .iter()
+        .any(|d| d.starts_with(home.join(".claude-acct4"))));
+    assert!(!dirs
+        .iter()
+        .any(|d| d.starts_with(home.join(".claude.json"))));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_or_nested_projects_dirs_are_walked_once() {
+    // Given: ~/.claude-alias/projects 가 ~/.claude-sub/projects 를 가리키는 심볼릭 링크.
+    let home = temp_home("claude-symlink");
+    std::fs::create_dir_all(home.join(".claude-sub/projects/p1")).unwrap();
+    std::fs::create_dir_all(home.join(".claude-alias")).unwrap();
+    std::os::unix::fs::symlink(
+        home.join(".claude-sub/projects"),
+        home.join(".claude-alias/projects"),
+    )
+    .unwrap();
+    // 다른 감시 폴더 안에 들어 있는 폴더도 한 번만.
+    let nested = home.join(".claude-sub/projects/p1");
+
+    // When
+    let mut dirs = watch_dirs_for(&home, &home.join(".codex"));
+    dirs.push(nested.clone());
+    let deduped = dedupe_dirs(dirs);
+
+    // Then: 같은 실제 폴더는 처음 나온 원래 경로(이름순으로 .claude-alias) 하나만 남는다.
+    let claude: Vec<_> = deduped
+        .iter()
+        .filter(|d| {
+            d.starts_with(home.join(".claude-sub")) || d.starts_with(home.join(".claude-alias"))
+        })
+        .collect();
+    assert_eq!(claude, vec![&home.join(".claude-alias/projects")]);
+    assert!(!deduped.contains(&nested));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn project_and_source_come_from_any_claude_root_including_symlink_targets() {
+    // Given: 링크 실제 경로에는 `.claude` 문자열이 없다.
+    let home = temp_home("claude-roots");
+    let store = home.join("store/projects");
+    std::fs::create_dir_all(store.join("-Users-me-repo")).unwrap();
+    std::fs::create_dir_all(home.join(".claude-sub/projects/-Users-me-sub")).unwrap();
+    std::fs::create_dir_all(home.join(".claude-work")).unwrap();
+    std::os::unix::fs::symlink(&store, home.join(".claude-work/projects")).unwrap();
+    let roots = claude_roots(&home);
+
+    // When: notify 가 실제 경로로, 걷기가 원래 경로로 보고하는 두 경우.
+    let canonical_store = std::fs::canonicalize(&store).unwrap();
+    let via_target = canonical_store.join("-Users-me-repo/session.jsonl");
+    let via_link = home.join(".claude-work/projects/-Users-me-repo/session.jsonl");
+    let sub = home.join(".claude-sub/projects/-Users-me-sub/abc.jsonl");
+
+    // Then
+    for path in [&via_target, &via_link] {
+        assert_eq!(
+            extract_project_for(path, &roots).as_deref(),
+            Some("-Users-me-repo")
+        );
+        assert_eq!(detect_source(path, &roots), "claude");
+    }
+    assert_eq!(
+        extract_project_for(&sub, &roots).as_deref(),
+        Some("-Users-me-sub")
+    );
+    assert_eq!(detect_source(&sub, &roots), "claude");
+    assert_eq!(
+        extract_project_for(Path::new("/elsewhere/x/y.jsonl"), &roots),
+        None
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn home_without_any_claude_dir_is_normal() {
+    // Given: Claude Code 를 한 번도 안 쓴 홈 (~/.claude, ~/.claude-* 모두 없음).
+    let home = temp_home("claude-none");
+
+    // When
+    let dirs = dedupe_dirs(watch_dirs_for(&home, &home.join(".codex")));
+    let roots = claude_roots(&home);
+
+    // Then: 오류 없이 감시 대상만 비고, 판정용 루트는 기본 경로 하나뿐이다.
+    assert!(dirs.is_empty(), "{dirs:?}");
+    assert_eq!(roots, vec![home.join(".claude/projects")]);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn claude_dir_created_after_startup_is_picked_up_by_rescan() {
+    // Given: 기동 시점에는 ~/.claude/projects 만 있다.
+    let home = temp_home("claude-late");
+    std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    let codex_home = home.join(".codex");
+    let mut seen = std::collections::HashSet::new();
+    let first = rescan_dirs(&home, &codex_home, &mut seen);
+    assert_eq!(first, vec![(home.join(".claude/projects"), true)]);
+
+    // When: 기동 뒤 새 계정 폴더가 생긴다 (CLAUDE_CONFIG_DIR=~/.claude-new 첫 실행).
+    std::fs::create_dir_all(home.join(".claude-new/projects/-Users-me-repo")).unwrap();
+    let second = rescan_dirs(&home, &codex_home, &mut seen);
+
+    // Then: 새 폴더만 새로 감시하고, 판정용 루트에도 들어간다.
+    assert_eq!(
+        second,
+        vec![
+            (home.join(".claude/projects"), false),
+            (home.join(".claude-new/projects"), true)
+        ]
+    );
+    let roots = claude_roots(&home);
+    assert!(roots.contains(&home.join(".claude-new/projects")));
+    let session = home.join(".claude-new/projects/-Users-me-repo/s.jsonl");
+    assert_eq!(
+        extract_project_for(&session, &roots).as_deref(),
+        Some("-Users-me-repo")
+    );
+    assert_eq!(detect_source(&session, &roots), "claude");
+    std::fs::remove_dir_all(&home).unwrap();
 }
