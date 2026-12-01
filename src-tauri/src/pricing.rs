@@ -83,6 +83,23 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Exact → longest-prefix → contains. 가장 긴 매칭이 가장 specific (opus-4-7 vs opus-4).
+fn lookup_price(model: &str) -> Option<&'static ModelPrice> {
+    let table = price_table();
+    table.get(model).or_else(|| {
+        table
+            .iter()
+            .filter(|(k, _)| model.starts_with(k.as_str()) || model.contains(k.as_str()))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, v)| v)
+    })
+}
+
+/// 단가표에 매칭되는 키가 있는지 — 단가 없는 모델(비용 0 적재)을 로그로 드러낼 때 쓴다.
+pub fn has_price(model: &str) -> bool {
+    lookup_price(model).is_some()
+}
+
 pub fn calc_cost_usd(
     model: &str,
     input_tokens: i64,
@@ -91,17 +108,7 @@ pub fn calc_cost_usd(
     cache_write_5m: i64,
     cache_write_1h: i64,
 ) -> f64 {
-    let table = price_table();
-    // Exact → longest-prefix → contains. 가장 긴 매칭이 가장 specific (opus-4-7 vs opus-4).
-    let price = table.get(model).or_else(|| {
-        table
-            .iter()
-            .filter(|(k, _)| model.starts_with(k.as_str()) || model.contains(k.as_str()))
-            .max_by_key(|(k, _)| k.len())
-            .map(|(_, v)| v)
-    });
-
-    if let Some(p) = price {
+    if let Some(p) = lookup_price(model) {
         // 긴 컨텍스트 요율은 캐시를 포함한 요청 전체 입력으로 판정한다.
         // 출력/추론 토큰 수와 누적 세션 토큰 수는 임계값에 포함하지 않는다.
         let prompt_tokens = input_tokens

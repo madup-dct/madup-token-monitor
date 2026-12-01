@@ -7,7 +7,10 @@ export const USAGE_SCOPE_OPTIONS = [
 ] as const;
 
 export type UsageScope = (typeof USAGE_SCOPE_OPTIONS)[number]["value"];
-export type UsageSource = "claude" | "claude-code" | "codex";
+export type UsageSource = "claude" | "claude-code" | "codex" | "hermes";
+
+/// Hermes Agent 사용량(Claude 구독 풀·codex-lb 등 여러 공급자 혼합)은 통합에만 포함한다.
+export const HERMES_SOURCES: readonly UsageSource[] = ["hermes"];
 
 export function isUsageScope(value: unknown): value is UsageScope {
   return USAGE_SCOPE_OPTIONS.some((option) => option.value === value);
@@ -21,7 +24,7 @@ export interface SourcePair<T> {
 export function sourcesForScope(scope: UsageScope): readonly UsageSource[] {
   switch (scope) {
     case "combined":
-      return ["claude", "claude-code", "codex"];
+      return ["claude", "claude-code", "codex", ...HERMES_SOURCES];
     case "claude":
       return ["claude", "claude-code"];
     case "codex":
@@ -32,6 +35,7 @@ export function sourcesForScope(scope: UsageScope): readonly UsageSource[] {
 }
 
 export function matchesUsageScope(source: string, scope: UsageScope): boolean {
+  if (source === "hermes") return scope === "combined";
   const provider =
     source === "codex"
       ? "codex"

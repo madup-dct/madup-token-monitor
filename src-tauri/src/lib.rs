@@ -8,6 +8,7 @@ pub mod codex_limit_sync;
 pub mod codex_limits;
 pub mod commands;
 pub mod db;
+pub mod hermes;
 pub mod models;
 pub mod parser;
 pub mod plugins;

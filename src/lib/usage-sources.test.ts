@@ -54,8 +54,8 @@ const CODEX_SUMMARY: Summary = {
 };
 
 describe("sourcesForScope", () => {
-  it("통합은 legacy Claude를 포함한 Claude 계열과 Codex만 포함한다", () => {
-    expect(sourcesForScope("combined")).toEqual(["claude", "claude-code", "codex"]);
+  it("통합은 legacy Claude를 포함한 Claude 계열, Codex, Hermes를 포함한다", () => {
+    expect(sourcesForScope("combined")).toEqual(["claude", "claude-code", "codex", "hermes"]);
   });
 
   it("개별 scope는 해당 provider 계열만 포함한다", () => {
@@ -65,9 +65,11 @@ describe("sourcesForScope", () => {
 });
 
 describe("matchesUsageScope", () => {
-  it("통합은 Claude 계열과 Codex만 포함한다", () => {
+  it("통합은 Claude 계열, Codex, Hermes만 포함한다", () => {
     expect(
-      ["claude", "claude-code", "codex"].every((source) => matchesUsageScope(source, "combined"))
+      ["claude", "claude-code", "codex", "hermes"].every((source) =>
+        matchesUsageScope(source, "combined")
+      )
     ).toBe(true);
     expect(matchesUsageScope("opencode", "combined")).toBe(false);
   });
@@ -76,6 +78,8 @@ describe("matchesUsageScope", () => {
     expect(matchesUsageScope("claude-code", "claude")).toBe(true);
     expect(matchesUsageScope("codex", "claude")).toBe(false);
     expect(matchesUsageScope("codex", "codex")).toBe(true);
+    expect(matchesUsageScope("hermes", "claude")).toBe(false);
+    expect(matchesUsageScope("hermes", "codex")).toBe(false);
   });
 });
 

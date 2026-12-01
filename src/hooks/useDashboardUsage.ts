@@ -1,5 +1,10 @@
 import { useMyHourly, useSummary, useTimeseries } from "@/hooks/useUsage";
-import { mergeSummaries, sourcesForScope, type UsageScope } from "@/lib/usage-sources";
+import {
+  HERMES_SOURCES,
+  mergeSummaries,
+  sourcesForScope,
+  type UsageScope,
+} from "@/lib/usage-sources";
 import type { Point, Range, Summary } from "@/types/models";
 
 const COMBINED_SOURCES = sourcesForScope("combined");
@@ -9,6 +14,8 @@ const CODEX_SOURCES = sourcesForScope("codex");
 interface SummaryPair {
   readonly claude: Summary | undefined;
   readonly codex: Summary | undefined;
+  /// 통합 합계에만 더한다 (Claude/Codex 개별 scope 에는 포함하지 않음).
+  readonly hermes: Summary | undefined;
 }
 
 interface PointSet {
@@ -94,6 +101,7 @@ function useSummaryPair(range: Range): SummaryPair {
   return {
     claude: useSummary(range, CLAUDE_SOURCES).data,
     codex: useSummary(range, CODEX_SOURCES).data,
+    hermes: useSummary(range, HERMES_SOURCES).data,
   };
 }
 
@@ -102,7 +110,9 @@ function selectSummary(scope: UsageScope, pair: SummaryPair): Summary | undefine
 }
 
 function combineSummaryPair(pair: SummaryPair): Summary | undefined {
-  return pair.claude && pair.codex ? mergeSummaries([pair.claude, pair.codex]) : undefined;
+  return pair.claude && pair.codex && pair.hermes
+    ? mergeSummaries([pair.claude, pair.codex, pair.hermes])
+    : undefined;
 }
 
 function isPointSetReady(values: PointSet): values is ReadyPointSet {

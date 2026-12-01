@@ -3,6 +3,17 @@
 버전별 패치 내역. 최신 버전이 위. README 의 "최근 패치" 섹션은 이 파일의 맨 위 항목만 요약한다.
 설치 파일은 [GitHub Releases](https://github.com/madup-dct/madup-token-monitor/releases) 참고.
 
+## 미발행 (다음 버전)
+
+### 수집 범위 확대
+
+- `CLAUDE_CONFIG_DIR`로 계정을 나눠 쓰는 Claude Code 폴더(`~/.claude-sub`, `~/.claude-work` 등 `~/.claude-*/projects`)의 로그도 수집합니다. 이전에는 `~/.claude/projects`만 읽었습니다. 앱 실행 뒤 새로 생긴 폴더는 5분 주기 재스캔 때 찾아 실시간 감시에 추가합니다. 심볼릭 링크로 같은 폴더를 가리키면 한 번만 읽습니다.
+- Hermes Agent 사용량(`~/.hermes/state.db`)을 새 소스 `hermes`로 수집합니다. 60초마다 읽기 전용으로 확인하고, 세션 누적값의 증가분만 기록해 중복 집계하지 않습니다. 대시보드에서는 "통합"에만 포함되고 Claude, Codex 개별 화면에는 포함되지 않습니다.
+  - Hermes가 저장하는 모델 별칭 `opus`, `sonnet`, `haiku`, `fable`은 각각 `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` 단가로 계산합니다.
+  - Hermes의 Claude 구독 세션은 Claude Code 로그를 남기지 않고, Hermes의 `codex app-server` 세션은 Codex 로그로 이미 수집되므로 Hermes 쪽에서 제외합니다.
+- 업데이트 후 첫 실행 때 보존 기간(이번 달과 직전 2개월) 안의 위 기록이 추가되고 사내 집계로 업로드됩니다.
+- Hermes 세션은 첫 확인 때 그때까지의 누적값 전체가 세션의 마지막 활동 시각 하루에 기록됩니다. 오래 이어진 세션이 있으면 그날 비용이 한 번 크게 늘어 보일 수 있습니다.
+
 ## v0.9.11 (2026-11-18)
 
 ### 수정 사항
