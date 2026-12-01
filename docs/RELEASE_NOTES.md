@@ -3,6 +3,14 @@
 버전별 패치 내역. 최신 버전이 위. README 의 "최근 패치" 섹션은 이 파일의 맨 위 항목만 요약한다.
 설치 파일은 [GitHub Releases](https://github.com/madup-dct/madup-token-monitor/releases) 참고.
 
+## v0.9.13 (2026-12-02)
+
+### Claude 멀티 계정 한도 표시 수정
+
+- `CLAUDE_CONFIG_DIR`로 계정을 나눠 쓰는 경우(`~/.claude-work` 등), 계정 카드에 그 계정의 이름과 이메일은 나오지만 한도(5시간, 7일, Fable) 숫자는 맥 기본 로그인 계정의 값이 표시되던 문제를 수정했습니다. 한도 조회 토큰을 항상 기본 로그인의 Keychain 항목(`Claude Code-credentials`)에서 읽었기 때문입니다.
+- 이제 `CLAUDE_CONFIG_DIR`가 지정되면 Claude Code가 그 폴더용으로 저장한 Keychain 항목(`Claude Code-credentials-<폴더 경로 SHA-256 앞 8자리>`)에서 토큰을 읽습니다. 그 항목이 없을 때 기본 로그인 토큰으로 대신 조회하지 않으므로, 다른 계정의 한도가 이 계정 이름으로 표시되지 않습니다(`~/.claude` 자체를 지정한 경우만 기본 항목도 확인).
+- 계정 하나만 쓰는 경우(`CLAUDE_CONFIG_DIR` 미지정)는 이전과 같습니다.
+
 ## v0.9.12 (2026-12-01)
 
 ### 수집 범위 확대

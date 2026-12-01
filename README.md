@@ -13,10 +13,9 @@
 
 ## 최근 패치
 
-**v0.9.12 (2026-12-01): Claude 추가 폴더와 Hermes Agent 사용량 수집, Claude 5.5 세대 단가 수정**
+**v0.9.13 (2026-12-02): Claude 멀티 계정 한도 표시 수정**
 
-- `~/.claude-*/projects`(CLAUDE_CONFIG_DIR로 나눈 Claude Code 폴더)와 Hermes Agent(`~/.hermes/state.db`) 사용량도 수집. Hermes는 "통합" 화면에 포함.
-- `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` 공식 단가 적용. 업데이트 후 첫 실행 때 보존 기간 안의 기존 기록 비용을 다시 계산하고 사내 집계에 다시 업로드.
+- `CLAUDE_CONFIG_DIR`로 지정한 계정의 한도를 그 계정 자신의 Keychain 토큰으로 조회. 이전에는 이름은 지정 계정, 숫자는 기본 로그인 계정 값이 표시됨. 단일 계정 사용자는 변화 없음.
 
 전체 이력은 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md) 참고.
 
