@@ -120,15 +120,49 @@ fn read_oauth_token() -> Option<String> {
     read_oauth_token_file()
 }
 
+/// 사용자가 지정한 Claude config dir (`CLAUDE_CONFIG_DIR`). 비어 있으면 None.
+fn custom_config_dir() -> Option<String> {
+    std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Claude Code(v2.1.52+)가 `CLAUDE_CONFIG_DIR`를 쓸 때 Keychain 서비스명에 붙이는 suffix:
+/// config dir 경로 문자열의 SHA-256 hex 앞 8자리 (예: "Claude Code-credentials-b76e4229").
+fn keychain_service_for_config_dir(config_dir: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(config_dir.as_bytes());
+    let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("Claude Code-credentials-{hex}")
+}
+
+/// 조회할 Keychain 서비스명 후보. 멀티 계정(`CLAUDE_CONFIG_DIR=~/.claude-xxx`)일 때는 그 계정의
+/// suffix 항목만 본다 — legacy 항목은 기본 로그인(다른 계정)의 토큰이라, 폴백하면 이름은
+/// 지정 계정인데 한도는 기본 계정 값이 표시되는 버그가 난다.
+fn keychain_service_candidates(config_dir: Option<&str>, default_dir: Option<&str>) -> Vec<String> {
+    const LEGACY: &str = "Claude Code-credentials";
+    match config_dir {
+        None => vec![LEGACY.to_string()],
+        Some(dir) => {
+            let trimmed = dir.trim_end_matches('/');
+            let mut v = vec![keychain_service_for_config_dir(dir)];
+            if trimmed != dir {
+                v.push(keychain_service_for_config_dir(trimmed));
+            }
+            if default_dir.is_some_and(|d| d.trim_end_matches('/') == trimmed) {
+                v.push(LEGACY.to_string());
+            }
+            v
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn read_oauth_token_keychain() -> Option<String> {
     use std::process::Command;
 
     let account = std::env::var("USER").ok()?;
-    // Claude Code v1: legacy service name. v2.1.52+ uses suffix hashes.
-    let candidates = [
-        "Claude Code-credentials".to_string(),
-    ];
+    let config_dir = custom_config_dir();
+    let default_dir = dirs::home_dir().map(|h| h.join(".claude").to_string_lossy().into_owned());
+    let candidates = keychain_service_candidates(config_dir.as_deref(), default_dir.as_deref());
 
     for service in &candidates {
         let output = Command::new("/usr/bin/security")
@@ -157,8 +191,7 @@ fn extract_token_from_keychain_data(data: &[u8]) -> Option<String> {
 }
 
 fn read_oauth_token_file() -> Option<String> {
-    let dir: PathBuf = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
+    let dir: PathBuf = custom_config_dir()
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
     let path = dir.join(".credentials.json");
@@ -387,5 +420,32 @@ mod tests {
         assert!(parse_claude_account("{}").is_none());
         assert!(parse_claude_account("not json").is_none());
         assert!(parse_claude_account(r#"{"oauthAccount": {"accountUuid": "x"}}"#).is_none());
+    }
+
+    #[test]
+    fn keychain_suffix_matches_claude_code_hash() {
+        // printf '%s' /Users/madup/.claude-work | shasum -a 256 → b76e4229...
+        assert_eq!(
+            keychain_service_for_config_dir("/Users/madup/.claude-work"),
+            "Claude Code-credentials-b76e4229"
+        );
+    }
+
+    #[test]
+    fn keychain_candidates_without_config_dir_use_legacy_only() {
+        assert_eq!(keychain_service_candidates(None, Some("/Users/a/.claude")), vec!["Claude Code-credentials"]);
+    }
+
+    #[test]
+    fn keychain_candidates_for_custom_dir_never_fall_back_to_legacy() {
+        let v = keychain_service_candidates(Some("/Users/madup/.claude-work"), Some("/Users/madup/.claude"));
+        assert_eq!(v, vec!["Claude Code-credentials-b76e4229"]);
+    }
+
+    #[test]
+    fn keychain_candidates_for_default_dir_keep_legacy_fallback() {
+        let v = keychain_service_candidates(Some("/Users/madup/.claude"), Some("/Users/madup/.claude"));
+        assert_eq!(v.last().unwrap(), "Claude Code-credentials");
+        assert_eq!(v.len(), 2);
     }
 }
