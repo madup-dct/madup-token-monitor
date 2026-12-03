@@ -1,5 +1,5 @@
-//! Hermes Agent 사용량 수집 — `~/.hermes/state.db` 를 읽기 전용으로 폴링해 `usage_events`
-//! 에 source="hermes" 로 넣는다.
+//! Hermes Agent 사용량 수집 — `~/.hermes/state.db` 와 프로필별 `~/.hermes/profiles/*/state.db`
+//! (`state_dbs`)를 읽기 전용으로 폴링해 `usage_events` 에 source="hermes" 로 넣는다.
 //!
 //! Hermes 는 JSONL 로그가 없고 세션별 누적 카운터만 SQLite 에 둔다. 누적값을 그대로 넣으면
 //! 폴링마다 중복되므로, 이미 옮긴 양을 `hermes_baselines`(로컬 DB) 에 기록해 두고
@@ -75,6 +75,70 @@ const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
 
 pub fn state_db_path(home: &Path) -> PathBuf {
     home.join(".hermes").join("state.db")
+}
+
+/// 읽을 Hermes DB 하나. `scope` 는 기준점 키·message_id 앞에 붙는 구분자다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateDb {
+    pub scope: String,
+    pub path: PathBuf,
+}
+
+/// 읽을 Hermes state.db 목록.
+///
+/// Hermes 는 프로필(`hermes -p <name>`, `HERMES_HOME=~/.hermes/profiles/<name>`)마다
+/// `~/.hermes/profiles/<name>/state.db` 를 따로 쓴다. 기본 DB 만 읽으면 프로필로 쓴 사용량이
+/// 통째로 빠진다(2026-12-03 실측: omh-tui 프로필 1,218만 토큰 누락).
+/// - 기본 `~/.hermes/state.db`: scope "" — v0.9.12 부터 쌓인 기준점 키를 그대로 써서 다시 세지 않는다.
+/// - `~/.hermes/profiles/<name>/state.db`: scope `profile:<name>`.
+/// - `hermes_home`(HERMES_HOME)이 위 두 곳 밖이면 scope `home:<경로>`.
+///
+/// 같은 파일(심볼릭 링크 포함)은 한 번만 읽는다. 없는 파일은 넣지 않는다.
+pub fn state_dbs(home: &Path, hermes_home: Option<&Path>) -> Vec<StateDb> {
+    let root = home.join(".hermes");
+    let mut candidates = vec![StateDb {
+        scope: String::new(),
+        path: state_db_path(home),
+    }];
+    if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
+        let mut profiles: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path().join("state.db");
+                path.is_file().then_some((name, path))
+            })
+            .collect();
+        profiles.sort();
+        candidates.extend(profiles.into_iter().map(|(name, path)| StateDb {
+            scope: format!("profile:{name}"),
+            path,
+        }));
+    }
+    if let Some(custom) = hermes_home {
+        candidates.push(StateDb {
+            scope: format!("home:{}", custom.display()),
+            path: custom.join("state.db"),
+        });
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|db| db.path.is_file())
+        .filter(|db| {
+            seen.insert(std::fs::canonicalize(&db.path).unwrap_or_else(|_| db.path.clone()))
+        })
+        .collect()
+}
+
+/// 기준점·message_id 키. 기본 DB(scope "")는 v0.9.12 와 같은 키를 쓴다.
+fn scoped_key(scope: &str, key: String) -> String {
+    if scope.is_empty() {
+        key
+    } else {
+        format!("{scope}|{key}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -451,7 +515,12 @@ fn build_buckets(
 /// `calc_cost_usd` 의 272K 초과(long context) 요율이 여러 호출의 합에 잘못 걸리지 않고,
 /// 나중에 recalc 가 저장된 행으로 다시 계산해도 같은 값이 나온다.
 /// 호출별 실제 크기는 모르므로 평균으로 나눈다(한계: 큰 요청 하나가 평균에 묻힐 수 있다).
-fn split_events(bucket: &Bucket, baseline: &Counters, delta: &Counters) -> Vec<UsageEvent> {
+fn split_events(
+    bucket: &Bucket,
+    scope: &str,
+    baseline: &Counters,
+    delta: &Counters,
+) -> Vec<UsageEvent> {
     let parts = delta.api_calls.clamp(1, delta.tokens().max(1));
     let model = resolve_model(&bucket.model);
     if !crate::pricing::has_price(&model) {
@@ -459,7 +528,7 @@ fn split_events(bucket: &Bucket, baseline: &Counters, delta: &Counters) -> Vec<U
             format!("no price for model {model:?}; stored with cost 0 until pricing.json covers it")
         });
     }
-    let message_id = format!("hermes:{}", bucket.key());
+    let message_id = format!("hermes:{}", scoped_key(scope, bucket.key()));
     // request_id 는 (기준점 → 새 누적값) 구간이다. 카운터가 줄었다가 예전 누적값으로 다시
     // 자라도 구간이 달라 INSERT OR IGNORE 에 조용히 버려지지 않는다.
     let snap = |t: &Counters| {
@@ -518,10 +587,21 @@ pub(crate) fn load_codex_sessions(conn: &Connection) -> rusqlite::Result<HashSet
 /// 버킷별 기준점과 비교해 증가분만 `usage_events` 에 넣고 기준점을 갱신한다.
 /// 같은 누적값으로 다시 불러도 아무것도 넣지 않는다(멱등). 실제로 넣은 행 수를 돌려준다.
 /// 새로 보인 app-server 세션 id 도 같은 트랜잭션에서 영구 기록한다.
+#[cfg(test)]
 pub(crate) fn persist_buckets(
     conn: &Connection,
     read: &ReadResult,
     cutoff_ms: i64,
+) -> rusqlite::Result<usize> {
+    persist_buckets_scoped(conn, read, cutoff_ms, "")
+}
+
+/// `persist_buckets` 와 같고, 기준점 키·message_id 를 `scope` 로 구분한다(프로필 DB).
+pub(crate) fn persist_buckets_scoped(
+    conn: &Connection,
+    read: &ReadResult,
+    cutoff_ms: i64,
+    scope: &str,
 ) -> rusqlite::Result<usize> {
     let tx = conn.unchecked_transaction()?;
     for session_id in &read.codex_sessions {
@@ -532,7 +612,7 @@ pub(crate) fn persist_buckets(
     }
     let mut inserted = 0usize;
     for bucket in &read.buckets {
-        let key = bucket.key();
+        let key = scoped_key(scope, bucket.key());
         let baseline = tx
             .query_row(
                 "SELECT input_tokens, output_tokens, cache_read, cache_write, api_calls
@@ -565,7 +645,7 @@ pub(crate) fn persist_buckets(
         let delta = raw_delta.clamp_non_negative();
         // 보존 컷오프 이전 활동은 넣지 않고 기준점만 옮긴다(watcher::persist_since 와 같은 규칙).
         if delta.tokens() > 0 && bucket.ts_ms >= cutoff_ms {
-            for event in split_events(bucket, &baseline, &delta) {
+            for event in split_events(bucket, scope, &baseline, &delta) {
                 crate::db::insert_usage_event(&tx, &event)?;
                 // source 가 hermes 라 insert_usage_event 는 INSERT 하나만 실행한다.
                 if tx.changes() > 0 {
@@ -597,6 +677,20 @@ pub(crate) fn persist_buckets(
 
 /// 한 번 폴링. state.db 가 없으면(Hermes 미설치) 정상으로 보고 0 을 돌려준다.
 pub fn poll_once(hermes_db: &Path, conn: &Connection, cutoff_ms: i64) -> Result<usize, String> {
+    poll_scoped(hermes_db, "", conn, cutoff_ms)
+}
+
+/// `state_dbs` 가 고른 DB 하나를 폴링한다.
+pub fn poll_db(db: &StateDb, conn: &Connection, cutoff_ms: i64) -> Result<usize, String> {
+    poll_scoped(&db.path, &db.scope, conn, cutoff_ms)
+}
+
+fn poll_scoped(
+    hermes_db: &Path,
+    scope: &str,
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<usize, String> {
     if !hermes_db.exists() {
         return Ok(0);
     }
@@ -604,7 +698,8 @@ pub fn poll_once(hermes_db: &Path, conn: &Connection, cutoff_ms: i64) -> Result<
         load_codex_sessions(conn).map_err(|e| format!("load codex sessions failed: {e}"))?;
     let read = read_buckets(hermes_db, cutoff_ms as f64 / 1000.0, &known_codex)
         .map_err(|e| format!("read {} failed: {e}", hermes_db.display()))?;
-    persist_buckets(conn, &read, cutoff_ms).map_err(|e| format!("persist failed: {e}"))
+    persist_buckets_scoped(conn, &read, cutoff_ms, scope)
+        .map_err(|e| format!("persist failed: {e}"))
 }
 
 #[cfg(test)]

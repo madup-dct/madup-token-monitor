@@ -336,22 +336,39 @@ fn rescan_dirs(
         .collect()
 }
 
-/// Hermes state.db 1회 폴링. state.db 가 없으면(미설치) 조용히 넘어간다.
+/// Hermes state.db 1회 폴링(기본 DB + 프로필 DB). 하나도 없으면(미설치) 조용히 넘어간다.
 /// 같은 오류는 바뀔 때만 로그한다(60초마다 같은 줄 반복 방지).
 fn hermes_poll_cycle(state: &WatchState, app: &AppHandle, last_error: &mut Option<String>) {
-    let path = crate::hermes::state_db_path(&home_dir());
-    if !path.exists() {
+    let hermes_home = std::env::var_os("HERMES_HOME").map(PathBuf::from);
+    let dbs = crate::hermes::state_dbs(&home_dir(), hermes_home.as_deref());
+    if dbs.is_empty() {
         return;
     }
     let result = db::open()
         .map_err(|e| format!("database open failed: {e}"))
-        .and_then(|conn| crate::hermes::poll_once(&path, &conn, crate::retention::cutoff_ms()));
-    match result {
-        Ok(inserted) => {
-            *last_error = None;
+        .and_then(|conn| {
+            // 한 DB 가 실패해도 나머지는 계속 읽는다. 오류는 모아서 한 줄로 남긴다.
+            let cutoff = crate::retention::cutoff_ms();
+            let mut inserted = 0usize;
+            let mut errors = Vec::new();
+            for hermes_db in &dbs {
+                match crate::hermes::poll_db(hermes_db, &conn, cutoff) {
+                    Ok(count) => inserted += count,
+                    Err(error) => errors.push(error),
+                }
+            }
             if inserted > 0 {
                 notify_change(app, &state.last_emit);
             }
+            if errors.is_empty() {
+                Ok(inserted)
+            } else {
+                Err(errors.join("; "))
+            }
+        });
+    match result {
+        Ok(_) => {
+            *last_error = None;
         }
         Err(error) => {
             if last_error.as_deref() != Some(error.as_str()) {

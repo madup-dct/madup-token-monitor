@@ -253,6 +253,17 @@ mod tests {
     }
 
     #[test]
+    fn test_calc_cost_gpt_6_sol_standard_and_long_context() {
+        // https://developers.openai.com/api/docs/models/gpt-6-sol — $2 / cached $0.20 / $10.
+        // Hermes codex 경로가 버전 없는 `gpt-6-sol` 로 기록해 단가표에 없어 $0 으로 저장되던 것(2026-12-03).
+        // 캐시 읽기는 6.1·6.2 Sol(0.05배)과 달리 입력의 0.1배다.
+        let sol = calc_cost_usd("gpt-6-sol", 60_000, 1_000, 40_000, 0, 0);
+        assert!((sol - 0.138).abs() < 1e-9, "sol={sol}");
+        let sol_long = calc_cost_usd("gpt-6-sol", 172_001, 1_000, 100_000, 0, 0);
+        assert!((sol_long - 0.743004).abs() < 1e-9, "sol_long={sol_long}");
+    }
+
+    #[test]
     fn test_calc_cost_gpt_6_2_astra_and_sol_standard_and_long_context() {
         // https://developers.openai.com/api/docs/models/gpt-6.2-astra — $8 / cached $0.40 / $40.
         // https://developers.openai.com/api/docs/models/gpt-6.2-sol — $2 / cached $0.10 / $10.

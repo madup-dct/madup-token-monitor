@@ -373,6 +373,9 @@ Hermes Agent 는 `session_model_usage`(보조 호출 포함 정본)의 (세션, 
 `--no-session-persistence` 라 Claude Code 로그와 겹치지 않고, 캐시 쓰기는 1h 요율(`cache_write_1h`)로
 저장한다. `codex app-server` 세션은 본 루프 행만 제외한다(Codex rollout 이 이미 셈). 표시 키가 지워져도
 계속 빼도록 `hermes_codex_sessions`(purge 대상 아님)에 영구 기록한다. 대시보드는 "통합"에만 포함한다.
+Hermes 프로필(`hermes -p <이름>`)은 `~/.hermes/profiles/<이름>/state.db` 에 따로 쓰므로 `hermes::state_dbs` 가
+기본 DB 와 함께 모두 읽는다(기본 위치 밖의 `HERMES_HOME` 도). 기본 DB 는 v0.9.12 기준점 키를 그대로 쓰고,
+프로필 DB 는 키·message_id 앞에 `profile:<이름>|` 를 붙여 같은 세션 id 가 있어도 섞이지 않게 한다.
 근거와 한계는 `hermes.rs` 상단 주석.
 
 로컬·원격 모두 **보존기간 2개월**(이번 달 + 직전 2개 달력 월). 로컬은 `retention.rs` 의

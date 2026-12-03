@@ -959,3 +959,100 @@ fn app_server_exclusion_is_sticky_and_keeps_auxiliary_rows() {
     drop(hermes);
     fs::remove_dir_all(&dir).expect("remove fixture directory");
 }
+
+fn opus_usage(session: &str, calls: i64, input: i64) -> Usage<'_> {
+    Usage {
+        session,
+        model: "opus",
+        provider: "anthropic",
+        task: "",
+        calls,
+        input,
+        output: 10,
+        cache_read: 100,
+        cache_write: 0,
+        reasoning: 0,
+        last_seen: T0 + 10.0,
+    }
+}
+
+#[test]
+fn state_dbs_reads_default_and_profile_dbs_once() {
+    let home = temp_dir("profiles-home");
+    let root = home.join(".hermes");
+    fs::create_dir_all(root.join("profiles/omh-tui")).unwrap();
+    fs::create_dir_all(root.join("profiles/empty")).unwrap();
+    create_hermes_db(&root.join("state.db"));
+    create_hermes_db(&root.join("profiles/omh-tui/state.db"));
+    let custom = temp_dir("profiles-custom");
+    create_hermes_db(&custom.join("state.db"));
+
+    // HERMES_HOME 이 프로필 폴더를 가리키면 같은 파일이라 한 번만 읽는다.
+    let scopes = |hermes_home: Option<&Path>| -> Vec<String> {
+        super::state_dbs(&home, hermes_home)
+            .into_iter()
+            .map(|db| db.scope)
+            .collect()
+    };
+    assert_eq!(
+        scopes(Some(&root.join("profiles/omh-tui"))),
+        vec![String::new(), "profile:omh-tui".to_owned()]
+    );
+    // 기본 위치 밖의 HERMES_HOME 은 따로 읽는다. state.db 가 없는 프로필은 넣지 않는다.
+    assert_eq!(
+        scopes(Some(&custom)),
+        vec![
+            String::new(),
+            "profile:omh-tui".to_owned(),
+            format!("home:{}", custom.display()),
+        ]
+    );
+    // Hermes 미설치: 빈 목록.
+    assert!(super::state_dbs(&temp_dir("profiles-none"), None).is_empty());
+}
+
+#[test]
+fn profile_db_usage_is_collected_without_colliding_with_default_db() {
+    let home = temp_dir("profiles-collect");
+    let root = home.join(".hermes");
+    fs::create_dir_all(root.join("profiles/omh-tui")).unwrap();
+    let default_db = create_hermes_db(&root.join("state.db"));
+    let profile_db = create_hermes_db(&root.join("profiles/omh-tui/state.db"));
+    // 두 DB 에 같은 세션 id 가 있어도 따로 센다.
+    for (conn, calls, input) in [(&default_db, 1, 100), (&profile_db, 2, 400)] {
+        add_session(conn, "same-id", "opus", None, None);
+        record(conn, &opus_usage("same-id", calls, input), false);
+    }
+    let local = local_db();
+    let dbs = super::state_dbs(&home, None);
+
+    let inserted: usize = dbs
+        .iter()
+        .map(|db| super::poll_db(db, &local, 0).expect("poll"))
+        .sum();
+    assert_eq!(inserted, 3, "기본 1건 + 프로필 2건");
+    assert_eq!(totals(&local).1, 500);
+
+    // 기본 DB 기준점 키는 v0.9.12 와 같고, 프로필 키에만 scope 가 붙는다.
+    let keys = sum_by(
+        &local,
+        "SELECT key, input_tokens FROM hermes_baselines ORDER BY key",
+    );
+    assert_eq!(
+        keys,
+        vec![
+            (
+                "profile:omh-tui|same-id:opus:anthropic:main".to_owned(),
+                400
+            ),
+            ("same-id:opus:anthropic:main".to_owned(), 100),
+        ]
+    );
+
+    // 다시 읽어도 늘지 않는다.
+    let again: usize = dbs
+        .iter()
+        .map(|db| super::poll_db(db, &local, 0).expect("poll again"))
+        .sum();
+    assert_eq!(again, 0);
+}
