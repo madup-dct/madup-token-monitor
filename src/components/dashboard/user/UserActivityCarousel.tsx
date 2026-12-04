@@ -1,7 +1,8 @@
 import { CarouselCard } from "@/components/dashboard/CarouselCard";
 import { HeatMap } from "@/components/HeatMap";
 import { RankBarList } from "@/components/ui/RankBarList";
-import { prettyToolName } from "@/lib/labels";
+import { formatTokensCompact } from "@/lib/format";
+import { prettyPluginId, prettyToolName } from "@/lib/labels";
 import type { McpUsage, PluginUsage } from "@/types/models";
 import type { UserToolRow } from "@/hooks/useUsage";
 
@@ -14,6 +15,9 @@ interface UsageList<T> {
 interface UserActivityCarouselProps {
   scopeLabel: string;
   heatmapData: { date: string; count: number; cost_usd: number }[];
+  /// 히트맵 하단 stat — 내 대시보드 활동 카드와 동일 (평균 일일 토큰 · 활동일/56).
+  avgDailyTokens: number;
+  activeDays56: number;
   mcp: UsageList<McpUsage>;
   plugins: UsageList<PluginUsage>;
   tools: UsageList<UserToolRow>;
@@ -28,6 +32,8 @@ function ErrorMessage({ error }: { error: Error | null }) {
 export function UserActivityCarousel({
   scopeLabel,
   heatmapData,
+  avgDailyTokens,
+  activeDays56,
   mcp,
   plugins,
   tools,
@@ -54,6 +60,22 @@ export function UserActivityCarousel({
               </div>
               <div className="hidden max-[1339px]:block max-[1339px]:w-fit max-[1339px]:mx-auto">
                 <HeatMap data={heatmapData} weeks={6} unitLabel="tokens" />
+              </div>
+              <div className="mt-5 pt-3.5 border-t border-hairline grid grid-cols-2 gap-3.5">
+                <div>
+                  <div className="text-[10px] font-bold tracking-[0.14em] uppercase text-text-tertiary mb-1.5">
+                    평균 일일 토큰
+                  </div>
+                  <div className="num text-[20px] font-medium text-text-primary">
+                    {formatTokensCompact(avgDailyTokens)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold tracking-[0.14em] uppercase text-text-tertiary mb-1.5">
+                    활동일
+                  </div>
+                  <div className="num text-[20px] font-medium text-lime">{activeDays56}/56</div>
+                </div>
               </div>
             </div>
           ),
@@ -85,7 +107,8 @@ export function UserActivityCarousel({
               <ErrorMessage error={plugins.error} />
               <RankBarList
                 items={plugins.data.map((item) => ({
-                  label: item.plugin_id,
+                  label: prettyPluginId(item.plugin_id),
+                  title: item.plugin_id,
                   value: Number(item.count),
                 }))}
                 formatValue={(value) => value.toLocaleString("ko-KR")}

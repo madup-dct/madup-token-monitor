@@ -413,6 +413,7 @@ rowid 재사용으로 워터마크가 신규 이벤트를 영구 누락시킨다
   |---|---|---|
   | KPI 카드 (eyebrow + 큰 숫자 + context) | `@/components/dashboard/KpiHero` | Dashboard, CompanyDashboard, UserDashboard, MyTeamPanel |
   | 기간별 사용량 카드 (chart/list 토글 + Tokens/Cost + Copy + Legend) | `@/components/dashboard/PeriodChartCard` | Dashboard, UserDashboard |
+  | "오늘" 피처 카드 (큰 토큰 + cached + 7d 평균 대비 + stat 4칸 + 7일 스파크라인) | `@/components/dashboard/TodayUsageCard` | Dashboard, UserDashboard |
   | TOP 막대 순위 리스트 (랭크 글리프 + gradient 막대) | `@/components/ui/RankBarList` | Dashboard, UserDashboard, CompanyDashboard |
   | 페이지넘김 carousel 카드 (헤더 회전 제목 + 화살표/점/자동토글) | `@/components/dashboard/CarouselCard` | Dashboard, UserDashboard |
   | 차트 범례 (square / dot / line / dashed) | `@/components/ui/Legend` | Dashboard, PeriodChartCard |
@@ -421,6 +422,7 @@ rowid 재사용으로 워터마크가 신규 이벤트를 영구 누락시킨다
   | 일자별 라인 차트 (SVG, 45+ pts) | `@/components/charts/DailyLineChart` | PeriodChartCard 내부에서만 (chartType auto 분기) |
   | 리더보드 행 | `@/components/charts/Leaderboard` | CompanyDashboard, MyTeamPanel, TeamDashboardPanel |
   | 팀 대시보드 (KPI + 멤버 리더보드 + 팀 MCP/플러그인 carousel) | `@/components/team/TeamDashboardPanel` | 팀 관리 드릴다운 (TeamManageList) |
+  | 멤버 시간대(0~23시)별 일평균 토큰 라인 (멤버 칩 on/off) | `@/components/team/MemberHourlyTrendCard` | MyTeamPanel |
   | 전사 유저 테이블 (권한·팀·토큰 정렬/필터/검색, 행→상세) | `@/components/team/UserFilterTable` | AdminAnalytics (사용량 분석) |
   | 사용자 리스트 모달 (엔터티→사용자 + 사용량, 행→상세) | `@/components/team/UserListModal` | AdminAnalytics (사용량 분석) |
   | Carousel prism/slide primitive (저수준) | `@/components/ui/PrismCarousel` | CarouselCard 내부, UsageSourceCarousel, CompanyDashboard·MyTeamPanel |
@@ -428,7 +430,7 @@ rowid 재사용으로 워터마크가 신규 이벤트를 영구 누락시킨다
   | 미니 통계 카드 (eyebrow+큰 숫자+suffix+foot, colSpan) | `@/components/dashboard/MiniStatCard` | Dashboard, UserDashboard |
   | 활성 카운트 dot grid (KPI rightAccessory) | `@/components/ui/DotGrid` | CompanyDashboard, MyTeamPanel |
   | 캐러셀 컨트롤 (이전/점/다음 + 선택적 자동 토글) | `@/components/ui/CarouselControls` | UsageSourceCarousel, CompanyDashboard, MyTeamPanel |
-  | 토큰 소스·계정 한도 캐러셀 | `@/components/dashboard/UsageSourceCarousel` | Dashboard (통합/Claude/Codex 전역 선택) |
+  | 토큰 소스·계정 한도 캐러셀 (`sourceTotals` 지정 시 한도 대신 소스별 기간 합계) | `@/components/dashboard/UsageSourceCarousel` | Dashboard (통합/Claude/Codex 전역 선택), UserDashboard |
   | Dropdown (single-select) | `@/components/ui/Select` | **모든 페이지** — native `<select>` 금지 |
   | 3단계 사용률 상태 점 (초록/주황/빨강, 이모지 대체) | `@/components/ui/StatusDot` | UsageLimitPanel, AccountLimits |
 

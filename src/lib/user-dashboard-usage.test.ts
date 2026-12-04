@@ -161,4 +161,50 @@ describe("buildUserDashboardUsage", () => {
 
     expect(result.weekAvgDailyTokens).toBe(10);
   });
+
+  it("내 대시보드와 같은 보조 지표(캐시·요청·기기·소스 합계·모델·주별 월)를 만든다", () => {
+    const result = buildUserDashboardUsage({
+      daily: [
+        ...daily.map((row) => ({ ...row, device_id: "mac-1" })),
+        {
+          date: "2026-06-30",
+          source: "codex",
+          device_id: "mac-2",
+          total_input: 1,
+          total_output: 1,
+          total_tokens: 10,
+          total_cost_usd: 0.1,
+        },
+      ],
+      hourly,
+      scope: "combined",
+      granularity: "weekly",
+      dailyRange: 7,
+      selectedMonth: "2026-06",
+      nowMs: NOW,
+    });
+
+    // 캐시 = total_tokens - 입력 - 출력 (claude 70 + claude-code 15 + codex 35)
+    expect(result.todayCache).toBe(120);
+    expect(result.todayRequests).toBe(2);
+    expect(result.activeDevices).toBe(2);
+    expect(result.scopeTotals.claude[0]).toEqual({ label: "오늘", tokens: 125, cost: 1.25 });
+    expect(result.scopeTotals.codex[2]?.tokens).toBe(50);
+    expect(result.sourceCosts[0]).toEqual({ label: "claude", value: 1 });
+    expect(result.modelTokens["1d"]).toEqual([
+      { label: "claude", value: 10 },
+      { label: "codex", value: 10 },
+    ]);
+    expect(result.availableMonths).toEqual(["2026-07", "2026-06"]);
+    expect(result.effectiveMonth).toBe("2026-06");
+    expect(result.rows.map((row) => row.date)).toEqual([
+      "2026-06-01",
+      "2026-06-08",
+      "2026-06-15",
+      "2026-06-22",
+      "2026-06-29",
+    ]);
+    expect(result.rows[result.rows.length - 1]?.tokens).toBe(10);
+    expect(result.labelFormat(result.rows[0]!)).toBe("6월 1주차");
+  });
 });

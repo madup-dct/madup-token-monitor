@@ -61,7 +61,13 @@ pub async fn get_codex_rate_limits() -> Result<Vec<CodexRateLimitSnapshot>, Stri
             return Vec::new();
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
-        read_current_codex_rate_limits_from(home, account.auth_started_at_ms, now_ms)
+        let rollout = read_current_codex_rate_limits_from(home, account.auth_started_at_ms, now_ms);
+        // 트레이 폴링 스레드가 받아 둔 usage API 관측과 limit_id 별 최신값으로 병합 (네트워크 없음).
+        select_latest_snapshots(
+            rollout
+                .into_iter()
+                .chain(crate::codex_usage_api::cached_snapshots(&account.account_id)),
+        )
     })
     .await
     .map_err(|error| error.to_string())

@@ -1,5 +1,4 @@
 import { Select } from "@/components/ui/Select";
-import { USAGE_SCOPE_OPTIONS, type UsageScope } from "@/lib/usage-sources";
 import type { AppRole } from "@/types/models";
 
 const ROLE_OPTIONS: { value: AppRole; label: string }[] = [
@@ -13,8 +12,8 @@ interface UserDashboardHeaderProps {
   displayName: string;
   avatarUrl: string | null;
   subEmail: string | null;
-  scope: UsageScope;
-  onScopeChange: (scope: UsageScope) => void;
+  /// 제목 아래 보조 문구 (오늘 날짜 등).
+  subtitle: string;
   canAssignRole: boolean;
   roleMessage: string | null;
   onAssignRole: (role: AppRole) => void;
@@ -25,8 +24,7 @@ export function UserDashboardHeader({
   displayName,
   avatarUrl,
   subEmail,
-  scope,
-  onScopeChange,
+  subtitle,
   canAssignRole,
   roleMessage,
   onAssignRole,
@@ -65,21 +63,13 @@ export function UserDashboardHeader({
             {displayName}의 대시보드
           </h1>
           <p className="text-[12px] text-text-tertiary mt-0.5">
-            {subEmail ? `${subEmail} · ` : ""}최근 30일 KPI · 캐시 포함 처리량
+            {subEmail ? `${subEmail} · ` : ""}
+            {subtitle}
           </p>
         </div>
       </div>
 
       <div className="flex items-start gap-4 shrink-0">
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] text-text-tertiary">데이터 소스</span>
-          <Select
-            value={scope}
-            onChange={(value) => onScopeChange(value as UsageScope)}
-            options={[...USAGE_SCOPE_OPTIONS]}
-            ariaLabel="토큰 데이터 소스"
-          />
-        </div>
         {canAssignRole ? (
           <div className="flex flex-col items-end gap-1">
             <div className="flex items-center gap-2">

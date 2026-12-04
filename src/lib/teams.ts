@@ -1,4 +1,5 @@
 import { supabase } from "@/lib/supabase";
+import type { TeamHourlyRow } from "@/lib/team-hourly";
 import type {
   Team,
   TeamMember,
@@ -144,6 +145,34 @@ export async function fetchTeamTopModels(
     totalTokens: Number(r.total_tokens),
     totalCost: Number(r.total_cost),
   }));
+}
+
+/// 팀 멤버들의 시간 버킷 사용량 (sinceIso 이후). usage_hourly RLS 가 가시 범위 강제
+/// (본인 / 공유 동의한 팀메이트 / manager+). 모델·기기·소스 행이 나뉘어 있어 페이지 단위로 모두 읽는다.
+export async function fetchTeamHourly(
+  userIds: readonly string[],
+  sinceIso: string
+): Promise<TeamHourlyRow[]> {
+  if (userIds.length === 0) return [];
+  const pageSize = 1_000;
+  const rows: TeamHourlyRow[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await supabase
+      .from("usage_hourly")
+      .select("user_id, hour_utc, input_tokens, output_tokens, cache_read, cache_write")
+      .in("user_id", [...userIds])
+      .gte("hour_utc", sinceIso)
+      .order("hour_utc", { ascending: true })
+      .order("user_id", { ascending: true })
+      .order("source", { ascending: true })
+      .order("model", { ascending: true })
+      .order("device_id", { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    const page = (data ?? []) as TeamHourlyRow[];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
 }
 
 /// 팀 생성. 트리거가 호출자를 owner 로 자동 등록.

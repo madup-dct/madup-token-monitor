@@ -18,11 +18,11 @@ import { PeriodChartCard } from "@/components/dashboard/PeriodChartCard";
 import { UsageSourceCarousel } from "@/components/dashboard/UsageSourceCarousel";
 import { CarouselCard } from "@/components/dashboard/CarouselCard";
 import { TodayStat } from "@/components/dashboard/TodayStat";
+import { TodayUsageCard } from "@/components/dashboard/TodayUsageCard";
 import { MiniStatCard } from "@/components/dashboard/MiniStatCard";
 import { HeatMap } from "@/components/HeatMap";
 import { RankBarList } from "@/components/ui/RankBarList";
 import { MiniBarList } from "@/components/ui/MiniBarList";
-import { Sparkline } from "@/components/ui/Sparkline";
 import { Select } from "@/components/ui/Select";
 import { CarouselControls } from "@/components/ui/CarouselControls";
 import { formatTokensCompact, formatUSD, formatKRW, formatPercent } from "@/lib/format";
@@ -465,7 +465,12 @@ export function Dashboard() {
     URL.revokeObjectURL(url);
   }
 
-  const todayDeltaUp = todayVsWeek >= 0;
+  const last7 = aggregateByPeriod(tsMonth ?? [], "daily").slice(-7);
+  const sparkLabels = [
+    last7[0]?.date.slice(5) ?? "",
+    last7[Math.floor(last7.length / 2)]?.date.slice(5) ?? "",
+    last7[last7.length - 1]?.date.slice(5) ?? "",
+  ] as const;
 
   return (
     <div className="px-7 pt-6 pb-8">
@@ -522,89 +527,34 @@ export function Dashboard() {
       {/* Grid */}
       <div className="grid grid-cols-12 gap-4">
         {/* ============ ROW 1: Today (col-8 feature) ============ */}
-        <section className="mc-card-feature col-span-8">
-          <header className="flex items-center justify-between mb-3.5 gap-3 relative">
-            <span className="mc-eyebrow">오늘 · {usageScopeLabel}</span>
-            <div className="flex items-center gap-2">
-              {weekAvgDailyTokens > 0 && (
-                <span className={todayDeltaUp ? "mc-delta-up" : "mc-delta-down"}>
-                  {todayDeltaUp ? "+" : "−"}
-                  {Math.abs(todayVsWeek * 100).toFixed(0)}% vs 7d 평균
-                </span>
-              )}
-            </div>
-          </header>
-
-          <div className="grid grid-cols-[1fr_220px] gap-6 items-start">
-            <div className="min-w-0">
-              <div className="flex items-baseline gap-2.5">
-                <span className="num text-[48px] font-medium leading-none tracking-[-0.02em] text-azure">
-                  {formatTokensCompact(todayTokens)}
-                </span>
-                <span className="text-[13px] text-text-secondary">
-                  tokens · <span className="num">{formatTokensCompact(todayCache)}</span> cached
-                </span>
-              </div>
-              <p className="text-[12px] text-text-tertiary mt-2.5 leading-snug">
-                입력 + 출력 + 캐시 read/write 합산 · {usageScopeLabel} 기준
-              </p>
-
-              <div className="mt-6 grid grid-cols-4 gap-4 pt-5 border-t border-hairline">
-                <TodayStat
-                  label="비용"
-                  value={formatUSD(todayCost)}
-                  sub={<span className="num">{formatKRW(todayCost)}</span>}
-                  color="amber"
-                />
-                {/* DB 미보유 차원 — 로컬 유지(요청수/세션수). aggregates/hourly 에 session_count 없음. */}
-                <TodayStat
-                  label="요청"
-                  value={todayMessages.toLocaleString("ko-KR")}
-                  sub="건"
-                  color="azure"
-                />
-                <TodayStat label="세션" value={String(todaySessions)} sub="개" color="violet" />
-                <TodayStat
-                  label="활성 기기"
-                  value={String(deviceCount ?? 1)}
-                  sub="대"
-                  color="lime"
-                />
-              </div>
-            </div>
-
-            <div
-              className="rounded-[10px] border border-hairline p-3.5 pb-2.5"
-              style={{ background: "var(--color-surface-2)" }}
-            >
-              <div className="text-[10px] font-bold tracking-[0.14em] uppercase text-text-tertiary mb-1.5">
-                최근 7일 추이
-              </div>
-              <div className="text-[15px] font-medium text-text-primary mb-1">
-                <span className="num">
-                  {formatTokensCompact(sparkValues[sparkValues.length - 1] ?? 0)}
-                </span>{" "}
-                <span className="text-text-tertiary text-[11px]">↘ 오늘</span>
-              </div>
-              <Sparkline values={sparkValues} width={190} height={84} />
-              <div className="flex justify-between num text-[9.5px] text-text-faint mt-1">
-                {(() => {
-                  const last7 = aggregateByPeriod(tsMonth ?? [], "daily").slice(-7);
-                  const first = last7[0]?.date.slice(5) ?? "";
-                  const mid = last7[Math.floor(last7.length / 2)]?.date.slice(5) ?? "";
-                  const lastEnd = last7[last7.length - 1]?.date.slice(5) ?? "";
-                  return (
-                    <>
-                      <span>{first}</span>
-                      <span>{mid}</span>
-                      <span>{lastEnd}</span>
-                    </>
-                  );
-                })()}
-              </div>
-            </div>
-          </div>
-        </section>
+        <TodayUsageCard
+          scopeLabel={usageScopeLabel}
+          todayTokens={todayTokens}
+          todayCache={todayCache}
+          weekAvgDailyTokens={weekAvgDailyTokens}
+          todayVsWeek={todayVsWeek}
+          sparkValues={sparkValues}
+          sparkLabels={sparkLabels}
+          stats={
+            <>
+              <TodayStat
+                label="비용"
+                value={formatUSD(todayCost)}
+                sub={<span className="num">{formatKRW(todayCost)}</span>}
+                color="amber"
+              />
+              {/* DB 미보유 차원 — 로컬 유지(요청수/세션수). aggregates/hourly 에 session_count 없음. */}
+              <TodayStat
+                label="요청"
+                value={todayMessages.toLocaleString("ko-KR")}
+                sub="건"
+                color="azure"
+              />
+              <TodayStat label="세션" value={String(todaySessions)} sub="개" color="violet" />
+              <TodayStat label="활성 기기" value={String(deviceCount ?? 1)} sub="대" color="lime" />
+            </>
+          }
+        />
 
         <UsageSourceCarousel
           scope={usageScope}

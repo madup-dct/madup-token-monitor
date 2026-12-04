@@ -16,10 +16,18 @@ interface UsageSourceCarouselProps {
   readonly scope: UsageScope;
   readonly onScopeChange: (scope: UsageScope) => void;
   readonly combinedTotals: readonly PeriodUsageTotal[];
-  readonly claudeUsage: OAuthUsage | null;
-  readonly claudeError: string | null;
+  /**
+   * 지정하면 Claude/Codex 면에 한도 대신 소스별 기간 합계를 보여준다 — 개인 사용량 상세처럼
+   * 본인 전용 OAuth 한도를 읽을 수 없는 화면용.
+   */
+  readonly sourceTotals?: {
+    readonly claude: readonly PeriodUsageTotal[];
+    readonly codex: readonly PeriodUsageTotal[];
+  };
+  readonly claudeUsage?: OAuthUsage | null;
+  readonly claudeError?: string | null;
   /** undefined = 첫 조회 중 (기록 없음과 구분) */
-  readonly codexLimits: readonly CodexRateLimitSnapshot[] | undefined;
+  readonly codexLimits?: readonly CodexRateLimitSnapshot[] | undefined;
   readonly refreshing: boolean;
   readonly lastSyncLabel: string;
   readonly nowMs: number;
@@ -30,8 +38,9 @@ export function UsageSourceCarousel({
   scope,
   onScopeChange,
   combinedTotals,
-  claudeUsage,
-  claudeError,
+  sourceTotals,
+  claudeUsage = null,
+  claudeError = null,
   codexLimits,
   refreshing,
   lastSyncLabel,
@@ -40,7 +49,12 @@ export function UsageSourceCarousel({
 }: UsageSourceCarouselProps) {
   const activeIndex = USAGE_SCOPE_OPTIONS.findIndex((option) => option.value === scope);
   const activeLabel = USAGE_SCOPE_OPTIONS[activeIndex]?.label ?? "통합";
-  const title = scope === "combined" ? "통합 사용량" : `${activeLabel} 한도`;
+  const title =
+    scope === "combined"
+      ? "통합 사용량"
+      : sourceTotals
+        ? `${activeLabel} 사용량`
+        : `${activeLabel} 한도`;
 
   function changeIndex(index: number) {
     const option = USAGE_SCOPE_OPTIONS[index];
@@ -66,7 +80,7 @@ export function UsageSourceCarousel({
         activeIndex={activeIndex}
         onIndexChange={changeIndex}
         auto={false}
-        height={scope === "combined" ? 180 : 248}
+        height={scope === "combined" || sourceTotals ? 180 : 248}
         motion="slide"
         faces={[
           {
@@ -75,11 +89,19 @@ export function UsageSourceCarousel({
           },
           {
             key: "claude",
-            node: <ClaudeLimits usage={claudeUsage} error={claudeError} nowMs={nowMs} />,
+            node: sourceTotals ? (
+              <CombinedUsage totals={sourceTotals.claude} />
+            ) : (
+              <ClaudeLimits usage={claudeUsage} error={claudeError} nowMs={nowMs} />
+            ),
           },
           {
             key: "codex",
-            node: <CodexLimits snapshots={codexLimits} nowMs={nowMs} />,
+            node: sourceTotals ? (
+              <CombinedUsage totals={sourceTotals.codex} />
+            ) : (
+              <CodexLimits snapshots={codexLimits} nowMs={nowMs} />
+            ),
           },
         ]}
       />

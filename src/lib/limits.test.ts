@@ -39,15 +39,23 @@ describe("한도 관측 시각", () => {
     expect(isLimitObservationFresh(nowMs + 5 * 60_000 + 1, nowMs)).toBe(false);
   });
 
-  it("새 계정 갱신 시각이 오래된 모델 관측을 새것으로 만들지 않는다", () => {
-    const old = { ...w("weekly_scoped", 5), observed_at: nowMs - 31 * 60_000 };
+  it("오래된 관측도 리셋 전이면 마지막 값으로 활성 유지한다", () => {
+    const yesterday = { ...w("weekly_scoped", 5), observed_at: nowMs - 20 * 3_600_000 };
     const recent = { ...w("weekly_scoped", 70), observed_at: nowMs };
-    expect(isAccountWindowFresh(row, old, nowMs)).toBe(false);
+    expect(isAccountWindowFresh(row, yesterday, nowMs)).toBe(true);
     expect(isAccountWindowFresh(row, recent, nowMs)).toBe(true);
-    expect(isAccountWindowFresh(row, w("weekly_all", 5), nowMs)).toBe(false);
+    // 모델별 시각이 없는 이전 Codex 업로드는 계정 갱신 시각으로 판정.
+    expect(isAccountWindowFresh(row, w("weekly_all", 5), nowMs)).toBe(true);
+    expect(
+      isAccountWindowFresh(
+        { ...row, provider: "claude", fetched_at: new Date(nowMs - 31 * 60_000).toISOString() },
+        w("weekly_all", 5),
+        nowMs
+      )
+    ).toBe(true);
     const rows = [
-      { ...row, account_id: "old", windows: [old] },
-      { ...row, account_id: "recent", windows: [recent] },
+      { ...row, account_id: "busy", windows: [recent] },
+      { ...row, account_id: "idle", windows: [yesterday] },
     ];
     expect(
       sortByRemainingDesc(
@@ -55,10 +63,30 @@ describe("한도 관측 시각", () => {
         (r) => r.windows.filter((window) => isAccountWindowFresh(r, window, nowMs)),
         "weekly_scoped"
       ).map((r) => r.account_id)
-    ).toEqual(["recent", "old"]);
+    ).toEqual(["idle", "busy"]);
   });
 
-  it("리셋된 창과 오래된 실제 fetch를 새 업로드 시각으로 표시하지 않는다", () => {
+  it("리셋 시각이 지나도록 갱신이 없거나 시각이 잘못되면 비활성화한다", () => {
+    expect(
+      isAccountWindowFresh(
+        row,
+        {
+          ...w("session", 70),
+          observed_at: nowMs - 6 * 3_600_000,
+          resets_at: new Date(nowMs - 1).toISOString(),
+        },
+        nowMs
+      )
+    ).toBe(false);
+    expect(
+      isAccountWindowFresh(row, { ...w("weekly_all", 5), observed_at: nowMs + 6 * 60_000 }, nowMs)
+    ).toBe(false);
+    expect(isAccountWindowFresh({ ...row, fetched_at: "invalid" }, w("weekly_all", 5), nowMs)).toBe(
+      false
+    );
+  });
+
+  it("리셋된 창은 방금 관측했어도 비활성화한다", () => {
     expect(
       isAccountWindowFresh(
         row,
@@ -67,13 +95,6 @@ describe("한도 관측 시각", () => {
           observed_at: nowMs,
           resets_at: new Date(nowMs).toISOString(),
         },
-        nowMs
-      )
-    ).toBe(false);
-    expect(
-      isAccountWindowFresh(
-        { ...row, provider: "claude", fetched_at: new Date(nowMs - 31 * 60_000).toISOString() },
-        w("weekly_all", 5),
         nowMs
       )
     ).toBe(false);

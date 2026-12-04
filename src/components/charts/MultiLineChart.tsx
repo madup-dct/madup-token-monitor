@@ -16,6 +16,7 @@ export function MultiLineChart({
   xLabels,
   formatValue,
   height = 280,
+  showLegend = true,
 }: MultiLineChartProps) {
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [hover, setHover] = useState<number | null>(null);
@@ -228,32 +229,34 @@ export function MultiLineChart({
       </svg>
 
       {/* 클릭 토글 범례 */}
-      <div className="flex gap-1.5 mt-2.5 flex-wrap">
-        {series.map((s) => {
-          const off = hidden.has(s.label);
-          return (
-            <button
-              key={s.label}
-              type="button"
-              onClick={() => toggle(s.label)}
-              aria-pressed={!off}
-              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border transition-colors ${
-                off ? "border-transparent opacity-45" : "border-hairline bg-surface-2"
-              }`}
-            >
-              <span
-                className="w-3.5 h-[3px] rounded-full shrink-0"
-                style={{ background: s.color }}
-              />
-              <span
-                className={`text-[11px] ${off ? "line-through text-text-tertiary" : "text-text-secondary"}`}
+      {showLegend ? (
+        <div className="flex gap-1.5 mt-2.5 flex-wrap">
+          {series.map((s) => {
+            const off = hidden.has(s.label);
+            return (
+              <button
+                key={s.label}
+                type="button"
+                onClick={() => toggle(s.label)}
+                aria-pressed={!off}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border transition-colors ${
+                  off ? "border-transparent opacity-45" : "border-hairline bg-surface-2"
+                }`}
               >
-                {s.label}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+                <span
+                  className="w-3.5 h-[3px] rounded-full shrink-0"
+                  style={{ background: s.color }}
+                />
+                <span
+                  className={`text-[11px] ${off ? "line-through text-text-tertiary" : "text-text-secondary"}`}
+                >
+                  {s.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }

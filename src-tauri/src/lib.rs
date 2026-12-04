@@ -6,6 +6,7 @@ pub mod codex_account;
 mod codex_home;
 pub mod codex_limit_sync;
 pub mod codex_limits;
+mod codex_usage_api;
 pub mod commands;
 pub mod db;
 pub mod hermes;
