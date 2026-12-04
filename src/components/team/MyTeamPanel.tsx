@@ -7,6 +7,7 @@ import {
   fetchMyMemberships,
   fetchMyTeams,
   fetchTeamAggregates,
+  fetchTeamHourly,
   fetchTeamMcp,
   fetchTeamMembersUsage,
   fetchTeamPlugins,
@@ -16,12 +17,14 @@ import {
 import type { TeamTopModel } from "@/lib/teams";
 import { formatTokensCompact, formatUSD, formatKRW } from "@/lib/format";
 import { topKValues } from "@/lib/usage-math";
+import { hourOfDayAverages, kstPeriodStartMs } from "@/lib/team-hourly";
 import { prettyPluginId } from "@/lib/labels";
 import { usePersistentState } from "@/lib/usePersistentState";
 import { Leaderboard } from "@/components/charts/Leaderboard";
 import { PrismCarousel } from "@/components/ui/PrismCarousel";
 import { CarouselControls } from "@/components/ui/CarouselControls";
 import { KpiHero } from "@/components/dashboard/KpiHero";
+import { MemberHourlyTrendCard } from "@/components/team/MemberHourlyTrendCard";
 import { DotGrid } from "@/components/ui/DotGrid";
 import { RingMeter } from "@/components/ui/RingMeter";
 import { RankBarList } from "@/components/ui/RankBarList";
@@ -81,6 +84,14 @@ export function MyTeamPanel() {
     true,
   );
   const [refreshing, setRefreshing] = useState(false);
+  // 시간대별 추이 차트에 켠 멤버(user_id, 선택 순서 = 색 순서). 팀 전환 시 초기화.
+  const [hourlySelected, setHourlySelected] = useState<string[]>([]);
+  // 시간대 평균의 기간 경계(KST 자정) 계산용 현재 시각 — 렌더 중 Date.now() 호출을 피하려 state 로 둔다.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = globalThis.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => globalThis.clearInterval(timer);
+  }, []);
 
   // fetchMyTeams = RLS 허용 전체 teams. admin 은 전체, 비-admin 은 본인 소속만으로 클라이언트 필터.
   const teamsQ = useQuery({
@@ -136,6 +147,7 @@ export function MyTeamPanel() {
   useEffect(() => {
     setConfirmLeave(false);
     setLeaveError(null);
+    setHourlySelected([]);
   }, [selectedTeamId]);
 
   const period = LB_RANGES[carouselIdx]!;
@@ -198,6 +210,25 @@ export function MyTeamPanel() {
     })),
   });
 
+  // 멤버 시간대별 추이 — 세 면(오늘/주/월) 중 가장 이른 시작부터 한 번에 읽고 면별로 잘라 쓴다.
+  // (이번 주가 지난달에 걸치면 주 시작이 월 시작보다 이르다.)
+  const hourlyMemberIds = [
+    ...new Set(
+      leaderboards.flatMap((q) => ((q.data ?? []) as TeamMemberUsage[]).map((r) => r.user_id))
+    ),
+  ].sort();
+  const hourlySinceMs = kstPeriodStartMs(
+    nowMs,
+    Math.max(...LB_RANGES.map((r) => rangeToDays(r)))
+  );
+  const hourlySinceIso = new Date(hourlySinceMs).toISOString();
+  const teamHourlyQ = useQuery({
+    queryKey: ["team_hourly", selectedTeamId, hourlySinceIso, hourlyMemberIds],
+    queryFn: () => fetchTeamHourly(hourlyMemberIds, hourlySinceIso),
+    enabled: !!selectedTeamId && hourlyMemberIds.length > 0,
+    staleTime: 5 * 60_000,
+  });
+
   async function handleRefresh() {
     setRefreshing(true);
     try {
@@ -207,6 +238,7 @@ export function MyTeamPanel() {
         qc.invalidateQueries({ queryKey: ["team_mcp"] }),
         qc.invalidateQueries({ queryKey: ["team_plugins"] }),
         qc.invalidateQueries({ queryKey: ["team_top_models"] }),
+        qc.invalidateQueries({ queryKey: ["team_hourly"] }),
       ]);
     } finally {
       setRefreshing(false);
@@ -443,6 +475,29 @@ export function MyTeamPanel() {
           </div>
         </section>
 
+        {/* ROW 2.5: 멤버 시간대별 일평균 토큰 — 칩으로 켠 멤버만 라인 표시 (면 기간 연동) */}
+        <MemberHourlyTrendCard
+          members={rows.flatMap((x) =>
+            x.user_id ? [{ user_id: x.user_id, display_name: x.display_name }] : []
+          )}
+          averages={hourOfDayAverages(
+            teamHourlyQ.data ?? [],
+            kstPeriodStartMs(nowMs, days),
+            nowMs
+          )}
+          selected={hourlySelected}
+          onToggle={(id) =>
+            setHourlySelected((prev) =>
+              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+            )
+          }
+          onClear={() => setHourlySelected([])}
+          periodLabel={label}
+          dayCount={days + 1}
+          isLoading={teamHourlyQ.isLoading}
+          error={teamHourlyQ.error}
+        />
+
         {/* ROW 3: 팀 MCP TOP (col-6) + 팀 플러그인 TOP (col-6) — 면별 기간 연동 */}
         <section className="mc-card col-span-6">
           <header className="flex items-center justify-between mb-3.5 gap-3 relative">
@@ -599,7 +654,7 @@ export function MyTeamPanel() {
         onIndexChange={setCarouselIdx}
         auto={autoRotate}
         intervalMs={7000}
-        height={680}
+        height={1060}
         faces={LB_RANGES.map((r, i) => ({ key: r, node: renderFace(r, i) }))}
       />
     </div>

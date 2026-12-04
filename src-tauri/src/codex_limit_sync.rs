@@ -39,11 +39,16 @@ pub fn upload_if_fresh() {
                 .map(|cache| cache.last_scan_ms.saturating_sub(1_000))
         })
         .unwrap_or(account.auth_started_at_ms);
-    let updates = crate::codex_limits::read_account_codex_rate_limits_from(
+    let mut updates = crate::codex_limits::read_account_codex_rate_limits_from(
         codex_home,
         account.auth_started_at_ms,
         modified_since,
     );
+    // rollout 이 없는 사용 경로(Hermes 등)도 한도가 올라가도록 usage API 관측을 함께 병합.
+    updates.extend(crate::codex_usage_api::refresh_if_due(
+        codex_home,
+        &account.account_id,
+    ));
     let snapshots = merge_snapshot_cache(&account, updates, scan_started_at);
     let Some(upload) = crate::codex_account::build_codex_limit_upload(&account, &snapshots) else {
         return;

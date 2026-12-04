@@ -7,6 +7,8 @@ export interface UserDailyAggregate {
   total_output: number;
   total_tokens: number;
   total_cost_usd: number;
+  /// 기기 식별자 — 활성 기기 수 집계용 (구버전 테스트 픽스처는 생략 가능).
+  device_id?: string;
 }
 
 export interface UserHourlyAggregate {
@@ -41,7 +43,7 @@ export async function fetchUserDailyAggregates(
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await supabase
       .from("usage_aggregates")
-      .select("date, source, total_input, total_output, total_tokens, total_cost_usd")
+      .select("date, source, device_id, total_input, total_output, total_tokens, total_cost_usd")
       .eq("user_id", userId)
       .gte("date", startKey)
       .order("date", { ascending: true })

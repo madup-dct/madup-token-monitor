@@ -7,17 +7,21 @@ export function isLimitObservationFresh(observedMs: number, nowMs: number): bool
   return Number.isFinite(ageMs) && ageMs >= -5 * 60_000 && ageMs <= 30 * 60_000;
 }
 
+/// 계정 한도 페이지의 창 활성 판정 — 마지막 관측값을 그 창의 리셋 시각까지 유효로 본다.
+/// 오늘 안 쓴 계정도 리셋 전이면 마지막 갱신 데이터로 보여주고, 리셋 시각이 지나도록
+/// 새 관측이 없으면(값이 더 이상 사실이 아님) 비활성화한다.
 export function isAccountWindowFresh(
   row: AccountLimitRow,
   window: LimitWindow,
   nowMs: number
 ): boolean {
-  // 이전 Codex 업로드에는 모델별 시각이 없으므로 새 관측을 기다린다.
+  // Codex 는 모델별 관측 시각, 없으면(이전 업로드) 계정 갱신 시각.
   const observedMs =
-    row.provider === "codex"
-      ? (window.observed_at ?? Number.NaN)
+    row.provider === "codex" && window.observed_at != null
+      ? window.observed_at
       : new Date(row.fetched_at).getTime();
-  return isLimitObservationFresh(observedMs, nowMs) && new Date(window.resets_at).getTime() > nowMs;
+  const resetMs = new Date(window.resets_at).getTime();
+  return Number.isFinite(observedMs) && observedMs <= nowMs + 5 * 60_000 && resetMs > nowMs;
 }
 
 export function remainingPct(utilization: number): number {
