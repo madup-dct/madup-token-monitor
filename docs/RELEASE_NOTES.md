@@ -3,6 +3,11 @@
 버전별 패치 내역. 최신 버전이 위. README 의 "최근 패치" 섹션은 이 파일의 맨 위 항목만 요약한다.
 설치 파일은 [GitHub Releases](https://github.com/madup-dct/madup-token-monitor/releases) 참고.
 
+## v0.9.16 (2026-12-14)
+
+- Codex와 Hermes의 GPT-6.3 Astra 사용량이 비용 $0으로 표시되던 문제를 수정했습니다. 기존 토큰 기록은 유지하고 첫 실행 때 비용을 다시 계산합니다.
+- [OpenAI 표준 요금](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 기준 추정치입니다. 100만 토큰당 입력 $8, 캐시 읽기 $0.40, 출력 $40이며 캐시 포함 입력이 272,000토큰을 초과하면 각각 $16, $0.80, $60입니다.
+
 ## v0.9.15 (2026-12-04)
 
 ### 내 팀: 멤버 시간대별 토큰
