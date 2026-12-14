@@ -433,6 +433,29 @@ mod tests {
     }
 
     #[test]
+    fn astra_63_backfill() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage_events (source, model, ts, input_tokens, output_tokens, cache_read, cost_usd)
+             VALUES ('codex', 'gpt-6.3-astra', 1, 172000, 1000, 100000, 0),
+                    ('hermes', 'gpt-6.3-astra', 2, 172001, 1000, 100000, NULL);",
+        ).unwrap();
+        set_sync_state(&conn, SYNC_WM_USAGE, "2").unwrap();
+        migrate(&conn).unwrap();
+        for (ts, expected) in [(1, 1.456), (2, 2.892016)] {
+            let cost: f64 = conn
+                .query_row("SELECT cost_usd FROM usage_events WHERE ts=?1", [ts], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!((cost - expected).abs() < 1e-9, "cost={cost}");
+        }
+        assert_eq!(get_sync_state(&conn, SYNC_WM_USAGE), None);
+        assert_eq!(recalc_cost_events(&conn, true).unwrap(), 0);
+    }
+
+    #[test]
     fn test_gpt_6_astra_backfill_preserves_tokens_and_resets_usage_sync_once() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
