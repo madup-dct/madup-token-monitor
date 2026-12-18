@@ -107,3 +107,46 @@ Dashboard → **Project Settings → API Keys** (또는 `/settings/api-keys`):
 
 1. **로컬**: 프로젝트 root 의 `.env` (gitignored)
 2. **GitHub Repository Secrets**: `docs/GITHUB_SECRETS.md` 참고
+
+## 10. 문의하기 Edge Function (`inquiry`)
+
+앱의 [문의하기]가 부르는 함수. 사용자 토큰을 확인하고 슬랙 채널 한 곳에 본 메시지 + 스레드(글·이미지)로 올린다.
+계약(요청·응답·오류 코드)은 `.omc/features/inquiry/API.md`. 슬랙 봇 준비는 `docs/SLACK_APP_SETUP.md` 의 "문의하기 게시 봇".
+
+| 구성 | 위치 |
+|---|---|
+| 함수 코드 | `supabase/functions/inquiry/index.ts`(진입점), `lib.ts`(검증·슬랙·횟수 로직), `lib.test.ts`(`pnpm test`) |
+| DB | `supabase/migrations/0028_inquiry_log.sql` — `inquiry_log` 테이블(본문 없음) + RPC `take_inquiry_slot` / `finish_inquiry` / `release_inquiry_slot` + 보존 정리 `purge_old_inquiry_log` |
+| 함수 설정 | `supabase/config.toml` 의 `[functions.inquiry] verify_jwt = false` — 토큰은 함수 안에서 `auth.getUser` 로 검증한다 |
+
+### 배포 순서 (정하늘)
+
+1. 마이그레이션: `supabase db push` 또는 SQL Editor 에서 `0028_inquiry_log.sql` 실행.
+   pg_cron 이 켜져 있으면 `purge-old-inquiry-log` 스케줄(매일 00:20 KST)이 같이 등록된다. 꺼져 있으면 NOTICE 만 남고 성공.
+2. 시크릿(값은 코드·앱·문서에 쓰지 않는다):
+   ```bash
+   supabase secrets set SLACK_BOT_TOKEN=<봇 토큰> SLACK_INQUIRY_CHANNEL_ID=<채널 ID>
+   ```
+   `SLACK_API_BASE` 는 테스트용 모의 서버 주소라 운영에는 두지 않는다. `SUPABASE_URL`·`SUPABASE_ANON_KEY` 는 Supabase 가 자동으로 넣는다.
+3. 함수 배포: `supabase functions deploy inquiry` (config.toml 의 verify_jwt=false 가 같이 적용된다. 대시보드에서 배포하면 "Verify JWT" 를 끈다).
+4. 확인: 앱(또는 curl)으로 1건 보내 채널에 본 메시지·스레드가 뜨는지 본다. 시크릿이 없으면 503 `INQUIRY_NOT_CONFIGURED`.
+5. 앱 릴리즈. 함수는 앱과 따로 배포·롤백된다.
+
+롤백: 함수만 내리려면 `supabase functions delete inquiry`(앱은 503/404 를 "보내지 못함"으로 안내). 테이블·RPC 는 남겨도 앱 다른 기능에 영향 없다.
+
+### 로컬 검증
+
+```bash
+supabase start                 # 마이그레이션 0001~0028 적용 + 함수 서빙(Docker 필요)
+supabase functions serve inquiry --env-file <시크릿 파일>   # SLACK_API_BASE 로 슬랙 모의 서버 지정 가능
+pnpm test                      # lib.test.ts 포함
+```
+
+- 기본 API 포트(54321)가 다른 프로그램과 겹치면 `config.toml` 의 `[api] port` 를 임시로 바꿔 띄운다(커밋하지 않는다).
+- 함수에서 호스트의 모의 서버는 `http://host.docker.internal:<포트>` 로 부른다.
+
+### 운영 메모
+
+- 횟수: 사용자별 10분 5건(429 + `retryAfter`). 같은 `requestId` 재요청은 다시 올리지 않고 처음 결과를 돌려준다.
+- 함수 로그에는 `inquiry_posted`(사용자 ID·접수번호·화면·글 길이·이미지 수)와 슬랙 오류 코드만 남는다. 토큰·본문·이미지는 남기지 않는다.
+- `inquiry_log` 는 앱에서 직접 읽거나 쓸 수 없다(권한 회수). 운영 확인은 SQL Editor(postgres)로.

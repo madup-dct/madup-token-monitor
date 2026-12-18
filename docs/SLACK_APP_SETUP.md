@@ -180,6 +180,23 @@ Slack → Supabase → https://[hosted]/auth-callback/   (안내 페이지)
 
 ---
 
+## 문의하기 게시 봇 (Bot Token)
+
+앱의 [문의하기]는 Supabase Edge Function `inquiry` 가 봇 토큰으로 슬랙 채널에 올린다(`docs/SUPABASE_SETUP.md` 10절).
+로그인용 User Token Scopes 와 별개다. 어느 채널·어느 봇을 쓸지는 정하늘 결정(추천: 토큰 모니터 전용 비공개 채널 + 토큰 모니터 App 에 봇 스코프 추가).
+
+1. 사용할 App → **OAuth & Permissions** → **Bot Token Scopes** 에 추가:
+   - `chat:write` — 본 메시지·스레드 글, 글 게시 실패 시 본 메시지 삭제(봇이 쓴 글만 지울 수 있음)
+   - `files:write` — 스레드에 이미지 올리기(`files.getUploadURLExternal` / `files.completeUploadExternal`)
+   - 그 밖의 스코프(채널 읽기, `users:read.email` 멘션 등)는 넣지 않는다. 함수는 멘션을 쓰지 않는다.
+2. **Reinstall to Workspace** → 발급된 **Bot User OAuth Token** 을 Supabase 시크릿 `SLACK_BOT_TOKEN` 으로만 등록(앱 `.env`·코드·문서에 쓰지 않는다).
+3. 문의 채널에 봇을 초대(`/invite @앱이름`)하고 채널 ID 를 시크릿 `SLACK_INQUIRY_CHANNEL_ID` 로 등록. 봇이 멤버가 아니면 `not_in_channel` 로 502.
+4. 기존 로그인 설정(User Token Scopes·Redirect URL·Supabase Slack Provider)은 바꾸지 않는다.
+
+토큰 회전: 슬랙에서 재발급 → `supabase secrets set SLACK_BOT_TOKEN=...` 만 바꾸면 된다(함수 재배포 불필요).
+
+---
+
 ## 매드업 워크스페이스 제한 (선택, Path A/B 공통)
 
 기본적으로 `0001_init.sql` 트리거가 `@madup.com` 이메일만 허용합니다. 추가로 Slack 워크스페이스 ID로도 제한하고 싶다면:

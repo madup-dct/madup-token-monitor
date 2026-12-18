@@ -5,6 +5,7 @@ import { useAuthUser } from "@/hooks/useAuthUser";
 import { roleAtLeast } from "@/hooks/useRole";
 import { signOut } from "@/lib/supabase";
 import { UpdateNotifier } from "@/components/UpdateNotifier";
+import { InquiryButton } from "@/components/inquiry/InquiryButton";
 import type { AppRole } from "@/types/models";
 
 const ROLE_LABEL: Record<AppRole, string | null> = {
@@ -247,6 +248,13 @@ export function Sidebar() {
       <UpdateNotifier />
 
       <div className="h-px bg-hairline mx-1" />
+
+      {/* 문의하기 — 프로필 블록 바로 위(로그인 뒤에만). aside 의 gap-5 를 줄여 프로필과 한 묶음으로 보이게 */}
+      {user ? (
+        <div className="-mb-3.5">
+          <InquiryButton />
+        </div>
+      ) : null}
 
       {/* User block */}
       {user ? (

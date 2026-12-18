@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
 interface ModalProps {
@@ -8,11 +8,23 @@ interface ModalProps {
   children: ReactNode;
   /// 패널 최대 폭 (px). 기본 880.
   maxWidth?: number;
+  /// 열릴 때 먼저 포커스할 요소. 없으면 패널의 첫 포커스 가능 요소(대개 [닫기]).
+  initialFocusRef?: RefObject<{ focus(): void } | null>;
+  /// [닫기] 버튼을 잠근다(예: 보내는 중). Esc·바깥 누름은 onClose 쪽에서 판단.
+  closeDisabled?: boolean;
 }
 
 /// body portal 모달. Esc / 백드롭 클릭 / 닫기 버튼으로 닫힘.
 /// body scroll lock + 초기 포커스 이동 + 단순 포커스 트랩.
-export function Modal({ open, onClose, title, children, maxWidth = 880 }: ModalProps) {
+export function Modal({
+  open,
+  onClose,
+  title,
+  children,
+  maxWidth = 880,
+  initialFocusRef,
+  closeDisabled = false,
+}: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -44,6 +56,10 @@ export function Modal({ open, onClose, title, children, maxWidth = 880 }: ModalP
     document.addEventListener("keydown", onKey);
     // 초기 포커스
     const id = window.setTimeout(() => {
+      if (initialFocusRef?.current) {
+        initialFocusRef.current.focus();
+        return;
+      }
       panelRef.current
         ?.querySelector<HTMLElement>(
           'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
@@ -56,7 +72,7 @@ export function Modal({ open, onClose, title, children, maxWidth = 880 }: ModalP
       window.clearTimeout(id);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open, onClose]);
+  }, [open, onClose, initialFocusRef]);
 
   if (!open) return null;
 
@@ -82,8 +98,9 @@ export function Modal({ open, onClose, title, children, maxWidth = 880 }: ModalP
           <button
             type="button"
             onClick={onClose}
+            disabled={closeDisabled}
             aria-label="닫기"
-            className="mc-icon-btn"
+            className="mc-icon-btn disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <svg
               width="14"
