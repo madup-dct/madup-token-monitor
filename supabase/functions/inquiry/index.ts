@@ -1,26 +1,28 @@
-// 문의하기 Edge Function 진입점 (계약: .omc/features/inquiry/API.md)
+// 문의하기 Edge Function 진입점 (계약: docs/SUPABASE_SETUP.md 10절)
 // Deno 환경 변수와 supabase-js 를 lib.ts 의 Deps 로 연결만 한다. 로직·검증은 lib.ts(vitest 로 테스트).
 //
-// 시크릿(정하늘이 배포 때 `supabase secrets set` 으로 설정, 코드·앱에 넣지 않음):
-//   SLACK_BOT_TOKEN, SLACK_INQUIRY_CHANNEL_ID — 없으면 503 INQUIRY_NOT_CONFIGURED
-//   SLACK_API_BASE — 테스트용 슬랙 모의 서버. 운영에서는 두지 않는다
-// SUPABASE_URL, SUPABASE_ANON_KEY 는 Supabase 가 자동으로 넣는다.
+// Supabase 가 자동으로 넣는 값만 쓴다(따로 설정할 시크릿 없음):
+//   SUPABASE_URL, SUPABASE_ANON_KEY — 사용자 토큰으로 RPC(take/finish/release_inquiry_slot) 호출
+//   SUPABASE_SECRET_KEYS 또는 SUPABASE_SERVICE_ROLE_KEY — 비공개 버킷 inquiry-images 업로드·정리에만 쓴다.
+//     없으면 503 INQUIRY_NOT_CONFIGURED
 
 import { createClient } from "npm:@supabase/supabase-js@2.105.3";
+import { pickServiceKey } from "../_shared/service_key.ts";
 import {
-  createSlackApi,
+  IMAGE_BUCKET,
   handleRequest,
   type Deps,
-  type Reporter,
+  type ImageStore,
   type SlotStore,
   type TakeResult,
 } from "./lib.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-const SLACK_BOT_TOKEN = Deno.env.get("SLACK_BOT_TOKEN") ?? "";
-const SLACK_INQUIRY_CHANNEL_ID = Deno.env.get("SLACK_INQUIRY_CHANNEL_ID") ?? "";
-const SLACK_API_BASE = Deno.env.get("SLACK_API_BASE") || "https://slack.com/api";
+const SERVICE_KEY = pickServiceKey(
+  Deno.env.get("SUPABASE_SECRET_KEYS"),
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")
+);
 
 const AUTH_OPTIONS = {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
@@ -43,36 +45,43 @@ function rpcStore(token: string): SlotStore {
   }
   return {
     take: (requestId) => rpc<TakeResult>("take_inquiry_slot", { p_request_id: requestId }),
-    finish: (id, slackTs, attached, failed) =>
+    finish: (id, input) =>
       rpc<boolean>("finish_inquiry", {
         p_id: id,
-        p_slack_ts: slackTs,
-        p_attached: attached,
-        p_failed: failed,
+        p_message: input.message,
+        p_screen: input.screen,
+        p_app_version: input.appVersion,
+        p_image_paths: input.imagePaths,
+        p_failed: input.failed,
       }),
     release: (id) => rpc<boolean>("release_inquiry_slot", { p_id: id }),
   };
 }
 
-async function getUser(token: string): Promise<{ id: string; reporter: Reporter } | null> {
+function imageStore(serviceKey: string): ImageStore {
+  const bucket = createClient(SUPABASE_URL, serviceKey, AUTH_OPTIONS).storage.from(IMAGE_BUCKET);
+  return {
+    async upload(path, bytes, contentType) {
+      const { error } = await bucket.upload(path, bytes, { contentType, upsert: true });
+      if (error) throw new Error("storage upload failed");
+    },
+    async remove(paths) {
+      const { error } = await bucket.remove(paths);
+      if (error) throw new Error("storage remove failed");
+    },
+  };
+}
+
+async function getUser(token: string): Promise<{ id: string } | null> {
   const { data, error } = await userClient(token).auth.getUser(token);
   if (error || !data.user) return null;
-  const user = data.user;
-  const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
-  const email = user.email ?? "";
-  const name =
-    [meta.full_name, meta.name].find(
-      (v): v is string => typeof v === "string" && v.trim() !== ""
-    ) ?? email;
-  return { id: user.id, reporter: { name: name.trim(), email } };
+  return { id: data.user.id };
 }
 
 const deps: Deps = {
   getUser,
   store: rpcStore,
-  slack: SLACK_BOT_TOKEN ? createSlackApi(SLACK_BOT_TOKEN, SLACK_API_BASE) : null,
-  channel: SLACK_INQUIRY_CHANNEL_ID || null,
-  now: () => new Date(),
+  images: SERVICE_KEY ? imageStore(SERVICE_KEY) : null,
   log: (event, fields) => console.log(JSON.stringify({ event, ...fields })),
 };
 

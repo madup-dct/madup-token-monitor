@@ -390,6 +390,10 @@ deno_version = 2
 [functions.inquiry]
 verify_jwt = false
 
+# 문의 피드(서아·지희 전용). 사용자 JWT 가 아니라 x-feed-key(범위 키, 서버는 SHA-256 만 보관)로 함수 안에서 인증한다.
+[functions.inquiry-feed]
+verify_jwt = false
+
 [analytics]
 enabled = true
 port = 54327
