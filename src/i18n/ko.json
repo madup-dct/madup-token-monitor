@@ -8,6 +8,58 @@
     "teamAdmin": "사용량 분석",
     "settings": "설정"
   },
+  "inquiry": {
+    "button": "문의하기",
+    "title": "문의하기",
+    "messageLabel": "문의 내용",
+    "placeholder": "어느 화면에서 무엇이 불편했는지, 무엇을 바라는지 적어 주세요.",
+    "context": "{{screen}} 화면 · v{{version}} 정보와 내 이름·이메일이 함께 전달돼요.",
+    "count": "{{count}} / {{max}}",
+    "captureLabel": "지금 화면 캡처 함께 보내기",
+    "captureHint": "이름·사용량이 보이면 빼 주세요.",
+    "captureFailed": "화면을 담지 못했어요. 필요하면 이미지를 직접 붙여 주세요.",
+    "captureFull": "이미지가 {{max}}장이라 화면 캡처는 빠져요.",
+    "captureAlt": "문의 창을 열기 전 화면",
+    "imagesLabel": "이미지",
+    "addImage": "이미지 추가",
+    "imagesHint": "⌘V로 붙여 넣어도 돼요 · 화면 캡처 포함 {{max}}장까지",
+    "imagesFull": "이미지는 {{max}}장까지예요",
+    "imageAlt": "첨부 이미지 {{n}}",
+    "removeImage": "첨부 이미지 {{n}} 빼기",
+    "imageAdding": "이미지를 붙이는 중",
+    "imageOnly": "이미지 파일만 붙일 수 있어요",
+    "imageUnreadable": "열 수 없거나 20MB가 넘는 이미지는 붙이지 않았어요",
+    "cancel": "취소",
+    "send": "보내기",
+    "sending": "보내는 중…",
+    "sendShortcut": "⌘Enter로 보내기",
+    "close": "닫기",
+    "screen": {
+      "userDetail": "사용자 상세",
+      "other": "기타"
+    },
+    "sent": {
+      "title": "접수했어요",
+      "id": "접수번호 {{id}}",
+      "body": "답은 슬랙으로 드릴게요.",
+      "partial": "글은 접수됐지만 이미지 {{count}}장은 올리지 못했어요. 답은 슬랙으로 드릴게요."
+    },
+    "error": {
+      "empty": "문의 내용을 입력해 주세요.",
+      "tooLong": "문의 내용은 2,000자까지 쓸 수 있어요.",
+      "tooManyImages": "이미지는 3장까지 보낼 수 있어요.",
+      "imageInvalid": "보낼 수 없는 이미지가 있어요. 그 이미지를 빼고 보내 주세요.",
+      "invalid": "보낼 수 없는 내용이 있어요. 글과 이미지를 확인해 주세요.",
+      "invalidReason": "{{reason}}",
+      "unauthorized": "로그인이 만료됐어요. 다시 로그인한 뒤 보내 주세요. 쓴 글은 남아 있어요.",
+      "inProgress": "앞서 보낸 문의를 처리하고 있어요. 잠시 뒤 다시 보내 주세요.",
+      "rateLimited": "문의를 너무 자주 보냈어요. {{minutes}}분 뒤 다시 보내 주세요.",
+      "slackFailed": "보내지 못했어요. 다시 보내 주세요.",
+      "notConfigured": "지금은 문의를 받을 수 없어요. 잠시 뒤 다시 시도해 주세요.",
+      "network": "연결이 불안정해 보내지 못했어요. 다시 보내 주세요.",
+      "unknown": "보내지 못했어요. 잠시 뒤 다시 보내 주세요."
+    }
+  },
   "dashboard": {
     "title": "토큰 사용 현황",
     "period": {
