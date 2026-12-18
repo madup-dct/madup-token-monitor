@@ -1,23 +1,33 @@
 /**
- * 문의하기 Edge Function 핵심 로직 (계약: .omc/features/inquiry/API.md)
+ * 문의하기 Edge Function 핵심 로직 (계약: docs/SUPABASE_SETUP.md 10절)
  *
  * 외부 import 가 없는 순수 TypeScript 라 Deno(Edge Runtime)와 Node(vitest) 양쪽에서 돈다.
  * index.ts 는 Deno 환경 변수·supabase-js 를 여기 Deps 로 연결만 한다.
  *
- * - 사용자 확인: Authorization 의 사용자 토큰을 auth.getUser 로 검증(401). 이름·이메일은 토큰의 사용자에서만 가져온다
- * - 횟수·중복: DB RPC(take_inquiry_slot / finish_inquiry / release_inquiry_slot, 0028)로 사용자별 10분 5건, 같은 requestId 재게시 방지
- * - 슬랙: 본 메시지 → 스레드에 글(rich_text 원문) → 이미지. 글 답글을 슬랙이 거절하면 본 메시지를 지운다
- *   (milot 문의 modum services/auth/inquiry/handler.py 규칙 이식: 제목 줄 이스케이프 + verbatim, link_names=false, unfurl 끔)
+ * - 사용자 확인: Authorization 의 사용자 토큰을 auth.getUser 로 검증(401)
+ * - 횟수·중복: DB RPC(take_inquiry_slot / finish_inquiry / release_inquiry_slot, 0028)로 사용자별 10분 5건, 같은 requestId 재저장 방지
+ * - 저장: 이미지 → 비공개 버킷 `inquiry-images/<id>/<n>.<ext>`(service 키, index.ts), 본문·화면·버전·경로 → finish_inquiry(사용자 토큰)
+ *   이미지 한 장 실패는 attachmentsFailed 로만 알리고 글은 접수한다. 본문 저장이 실패하면 500 + 칸·이미지 정리
  * - 응답·로그에 토큰·본문·이미지를 넣지 않는다
  */
 
+import {
+  IMAGE_SLOTS,
+  candidateImagePaths,
+  imagePath,
+  type ImageExt,
+} from "../_shared/inquiry_images.ts";
+
+export { IMAGE_BUCKET, candidateImagePaths, imagePath } from "../_shared/inquiry_images.ts";
+export type { ImageExt } from "../_shared/inquiry_images.ts";
+
 export const MESSAGE_MAX_LENGTH = 2000;
-export const IMAGES_MAX = 3;
+export const IMAGES_MAX = IMAGE_SLOTS;
 export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 export const BODY_MAX_BYTES = 9_000_000;
 export const INQUIRY_ID_PREFIX = "TM-";
 
-/** 화면 코드 → 슬랙 표시 이름. 사이드바 메뉴 이름(src/i18n/ko.json nav)과 맞춘다 */
+/** 화면 코드(앱 src/lib/inquiry.ts screenFromPath) → 표시 이름. 0028 의 screen check 목록과 같다 */
 export const SCREEN_LABELS: Readonly<Record<string, string>> = {
   dashboard: "내 대시보드",
   team: "내 팀",
@@ -35,10 +45,16 @@ const APP_VERSION_RE = /^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]{1,20})?$/;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const IMAGE_TYPES = [
-  { prefix: "data:image/jpeg;base64,", ext: "jpg", magic: [0xff, 0xd8, 0xff] },
+  {
+    prefix: "data:image/jpeg;base64,",
+    ext: "jpg",
+    contentType: "image/jpeg",
+    magic: [0xff, 0xd8, 0xff],
+  },
   {
     prefix: "data:image/png;base64,",
     ext: "png",
+    contentType: "image/png",
     magic: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
   },
 ] as const;
@@ -52,13 +68,13 @@ export const CORS_HEADERS: Readonly<Record<string, string>> = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-export type ImageExt = "jpg" | "png";
 /** ArrayBuffer 기반(SharedArrayBuffer 아님) — fetch body 로 바로 보낼 수 있다 */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
 export interface DecodedImage {
   bytes: Bytes;
   ext: ImageExt;
+  contentType: "image/jpeg" | "image/png";
 }
 
 export interface InquiryInput {
@@ -67,11 +83,6 @@ export interface InquiryInput {
   screen: string;
   appVersion: string;
   images: DecodedImage[];
-}
-
-export interface Reporter {
-  name: string;
-  email: string;
 }
 
 export class InquiryError extends Error {
@@ -128,7 +139,7 @@ export function decodeImage(value: unknown, index: number): DecodedImage {
   if (!bytes || bytes.length < type.magic.length || !type.magic.every((b, i) => bytes[i] === b)) {
     throw invalid("이미지를 읽을 수 없습니다", "images", index);
   }
-  return { bytes, ext: type.ext };
+  return { bytes, ext: type.ext, contentType: type.contentType };
 }
 
 /** 요청 본문(JSON 파싱 결과)을 검증한다. 알 수 없는 필드는 무시 */
@@ -164,192 +175,11 @@ export function validateBody(raw: unknown): InquiryInput {
   return { requestId: requestId.toLowerCase(), message, screen, appVersion, images };
 }
 
-// ---------- 슬랙 메시지 ----------
-
-export function escapeMrkdwn(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function mrkdwn(text: string) {
-  // verbatim: 글자 속 주소·채널 이름·@here 를 슬랙이 스스로 해석하지 않는다
-  return { type: "mrkdwn", text, verbatim: true };
-}
-
-/** KST "YYYY-MM-DD HH:mm" */
-export function formatKst(date: Date): string {
-  const kst = new Date(date.getTime() + 9 * 60 * 60 * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${kst.getUTCFullYear()}-${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())} ${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}`;
-}
-
 export function inquiryIdOf(id: number | string): string {
   return `${INQUIRY_ID_PREFIX}${id}`;
 }
 
-/** 본 메시지(알림 글 + 블록). 사용자 글과 이미지는 이 메시지의 스레드에 단다 */
-export function buildHeader(args: {
-  inquiryId: string;
-  screen: string;
-  appVersion: string;
-  reporter: Reporter;
-  sentAt: Date;
-}): { text: string; blocks: unknown[] } {
-  const label = SCREEN_LABELS[args.screen] ?? SCREEN_LABELS.other;
-  const who = `${args.reporter.name}(${args.reporter.email})`;
-  const text = escapeMrkdwn(
-    `토큰 모니터 문의 · ${args.inquiryId} · ${label} · v${args.appVersion} · ${who}`
-  );
-  const blocks = [
-    {
-      type: "section",
-      text: mrkdwn(
-        `*토큰 모니터 문의*  ${escapeMrkdwn(args.inquiryId)}\n${escapeMrkdwn(args.reporter.name)} (${escapeMrkdwn(args.reporter.email)})`
-      ),
-    },
-    {
-      type: "section",
-      fields: [
-        mrkdwn(`*화면*\n${escapeMrkdwn(label)}`),
-        mrkdwn(`*앱 버전*\nv${escapeMrkdwn(args.appVersion)}`),
-        mrkdwn(`*보낸 시각*\n${formatKst(args.sentAt)} KST`),
-      ],
-    },
-  ];
-  return { text, blocks };
-}
-
-/** 스레드 첫 답글(사용자 글). rich_text 의 text 요소에 원문 그대로 — 줄바꿈이 보이고 멘션·링크로 바뀌지 않는다 */
-export function messageBlocks(message: string): unknown[] {
-  return [
-    {
-      type: "rich_text",
-      elements: [{ type: "rich_text_section", elements: [{ type: "text", text: message }] }],
-    },
-  ];
-}
-
-// ---------- 슬랙 API ----------
-
-/** 슬랙이 ok=false 로 거절했다. 메시지는 올라가지 않았다 */
-export class SlackRejectedError extends Error {
-  constructor(
-    readonly method: string,
-    readonly slackError: string
-  ) {
-    super(`slack ${method} rejected: ${slackError}`);
-  }
-}
-
-/** 통신 오류·응답 유실. 올라갔는지 알 수 없다 */
-export class SlackNetworkError extends Error {
-  constructor(readonly method: string) {
-    super(`slack ${method} failed`);
-  }
-}
-
-export interface SlackApi {
-  postMessage(channel: string, text: string, blocks: unknown[], threadTs?: string): Promise<string>;
-  deleteMessage(channel: string, ts: string): Promise<void>;
-  uploadImage(
-    channel: string,
-    threadTs: string,
-    bytes: Bytes,
-    filename: string,
-    title: string
-  ): Promise<void>;
-}
-
-type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-
-const SLACK_TIMEOUT_MS = 10_000;
-const SLACK_UPLOAD_TIMEOUT_MS = 30_000;
-
-export function createSlackApi(
-  token: string,
-  apiBase: string,
-  fetchImpl: FetchLike = fetch
-): SlackApi {
-  const base = apiBase.replace(/\/+$/, "");
-
-  async function call(
-    method: string,
-    init: { json?: unknown; form?: Record<string, string> }
-  ): Promise<Record<string, unknown>> {
-    let body: Record<string, unknown>;
-    try {
-      const res = await fetchImpl(`${base}/${method}`, {
-        method: "POST",
-        headers: init.json
-          ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" }
-          : {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/x-www-form-urlencoded",
-            },
-        body: init.json
-          ? JSON.stringify(init.json)
-          : new URLSearchParams(init.form ?? {}).toString(),
-        signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
-      });
-      body = (await res.json()) as Record<string, unknown>;
-    } catch {
-      throw new SlackNetworkError(method);
-    }
-    if (body.ok !== true)
-      throw new SlackRejectedError(method, typeof body.error === "string" ? body.error : "unknown");
-    return body;
-  }
-
-  return {
-    async postMessage(channel, text, blocks, threadTs) {
-      const payload: Record<string, unknown> = {
-        channel,
-        text,
-        blocks,
-        // 사용자 글의 @channel·@here 와 링크가 해석되거나 미리보기로 펼쳐지지 않게 한다
-        link_names: false,
-        unfurl_links: false,
-        unfurl_media: false,
-      };
-      if (threadTs) payload.thread_ts = threadTs;
-      const res = await call("chat.postMessage", { json: payload });
-      if (typeof res.ts !== "string") throw new SlackNetworkError("chat.postMessage");
-      return res.ts;
-    },
-    async deleteMessage(channel, ts) {
-      await call("chat.delete", { json: { channel, ts } });
-    },
-    async uploadImage(channel, threadTs, bytes, filename, title) {
-      const ticket = await call("files.getUploadURLExternal", {
-        form: { filename, length: String(bytes.length) },
-      });
-      const uploadUrl = ticket.upload_url;
-      const fileId = ticket.file_id;
-      if (typeof uploadUrl !== "string" || typeof fileId !== "string")
-        throw new SlackNetworkError("files.getUploadURLExternal");
-      try {
-        // 받은 주소는 미리 서명된 일회용이라 토큰을 싣지 않는다
-        const res = await fetchImpl(uploadUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
-          body: bytes,
-          signal: AbortSignal.timeout(SLACK_UPLOAD_TIMEOUT_MS),
-        });
-        if (!res.ok) throw new Error(String(res.status));
-      } catch {
-        throw new SlackNetworkError("file upload");
-      }
-      await call("files.completeUploadExternal", {
-        form: {
-          files: JSON.stringify([{ id: fileId, title }]),
-          channel_id: channel,
-          thread_ts: threadTs,
-        },
-      });
-    },
-  };
-}
-
-// ---------- 횟수·중복 저장소(RPC) ----------
+// ---------- 저장소(RPC·Storage) ----------
 
 export type TakeResult =
   | { outcome: "ok"; id: number }
@@ -357,23 +187,36 @@ export type TakeResult =
   | { outcome: "in_progress"; id?: number; retry_after: number }
   | { outcome: "rate_limited"; retry_after: number };
 
+export interface FinishInput {
+  message: string;
+  screen: string;
+  appVersion: string;
+  imagePaths: string[];
+  failed: number;
+}
+
+/** 사용자 토큰으로 부르는 RPC(0028) */
 export interface SlotStore {
   take(requestId: string): Promise<TakeResult>;
-  finish(id: number, slackTs: string, attached: number, failed: number): Promise<boolean>;
+  finish(id: number, input: FinishInput): Promise<boolean>;
   release(id: number): Promise<boolean>;
+}
+
+/** 비공개 버킷(service 키). 업로드는 같은 경로를 덮어쓴다(이어받기 재시도) */
+export interface ImageStore {
+  upload(path: string, bytes: Bytes, contentType: string): Promise<void>;
+  remove(paths: string[]): Promise<void>;
 }
 
 // ---------- 요청 처리 ----------
 
 export interface Deps {
   /** 토큰의 사용자. 무효·만료면 null */
-  getUser(token: string): Promise<{ id: string; reporter: Reporter } | null>;
+  getUser(token: string): Promise<{ id: string } | null>;
   /** 사용자 토큰으로 RPC 를 부르는 저장소 */
   store(token: string): SlotStore;
-  /** 시크릿이 없으면 null → 503 */
-  slack: SlackApi | null;
-  channel: string | null;
-  now(): Date;
+  /** 서버 키가 없으면 null → 503 */
+  images: ImageStore | null;
   log(event: string, fields: Record<string, unknown>): void;
 }
 
@@ -416,11 +259,11 @@ async function readJson(req: Request): Promise<unknown> {
 
 const UNAUTHORIZED = () =>
   new InquiryError(401, "UNAUTHORIZED", "로그인이 필요합니다. 다시 로그인해 주세요");
-const SLACK_FAILED = () =>
+const INTERNAL = () =>
   new InquiryError(
-    502,
-    "INQUIRY_SLACK_FAILED",
-    "문의를 보내지 못했습니다. 잠시 뒤 다시 시도해 주세요"
+    500,
+    "INQUIRY_INTERNAL",
+    "문의를 접수하지 못했습니다. 잠시 뒤 다시 시도해 주세요"
   );
 
 export async function handleRequest(req: Request, deps: Deps): Promise<Response> {
@@ -432,13 +275,7 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
   } catch (e) {
     if (e instanceof InquiryError) return errorResponse(e);
     deps.log("inquiry_internal_error", { error: e instanceof Error ? e.name : "unknown" });
-    return errorResponse(
-      new InquiryError(
-        500,
-        "INQUIRY_INTERNAL",
-        "문의를 접수하지 못했습니다. 잠시 뒤 다시 시도해 주세요"
-      )
-    );
+    return errorResponse(INTERNAL());
   }
 }
 
@@ -450,7 +287,8 @@ async function submit(req: Request, deps: Deps): Promise<Response> {
   const user = await deps.getUser(token);
   if (!user) throw UNAUTHORIZED();
   const input = validateBody(raw);
-  if (!deps.slack || !deps.channel) {
+  const images = deps.images;
+  if (!images) {
     throw new InquiryError(
       503,
       "INQUIRY_NOT_CONFIGURED",
@@ -474,112 +312,73 @@ async function submit(req: Request, deps: Deps): Promise<Response> {
         409,
         "INQUIRY_IN_PROGRESS",
         "같은 문의를 보내는 중입니다. 잠시 뒤 다시 확인해 주세요",
-        {
-          retryAfter: Math.max(1, Math.ceil(taken.retry_after)),
-        }
+        { retryAfter: Math.max(1, Math.ceil(taken.retry_after)) }
       );
     case "rate_limited":
       throw new InquiryError(
         429,
         "INQUIRY_RATE_LIMITED",
         "문의를 너무 자주 보냈습니다. 잠시 뒤 다시 보내 주세요",
-        {
-          retryAfter: Math.max(1, Math.ceil(taken.retry_after)),
-        }
+        { retryAfter: Math.max(1, Math.ceil(taken.retry_after)) }
       );
   }
 
-  const slotId = taken.id;
-  let posted = false;
+  const id = taken.id;
+  const inquiryId = inquiryIdOf(id);
+  let saved = false;
   try {
-    const result = await post(
-      deps.slack,
-      deps.channel,
-      input,
-      user,
-      inquiryIdOf(slotId),
-      deps.now()
-    );
-    posted = true;
-    const saved = await store
-      .finish(slotId, result.ts, result.attached, result.failed)
-      .catch(() => false);
-    if (!saved)
-      deps.log("inquiry_finish_not_saved", { user_id: user.id, inquiry_id: inquiryIdOf(slotId) });
-    deps.log("inquiry_posted", {
+    const paths: string[] = [];
+    for (const [i, image] of input.images.entries()) {
+      const path = imagePath(id, i + 1, image.ext);
+      try {
+        await images.upload(path, image.bytes, image.contentType);
+        paths.push(path);
+      } catch {
+        deps.log("inquiry_image_failed", { inquiry_id: inquiryId, index: i + 1 });
+      }
+    }
+    const failed = input.images.length - paths.length;
+    const ok = await store.finish(id, {
+      message: input.message,
+      screen: input.screen,
+      appVersion: input.appVersion,
+      imagePaths: paths,
+      failed,
+    });
+    if (!ok) throw new Error("finish_inquiry: row not pending");
+    saved = true;
+    deps.log("inquiry_saved", {
       user_id: user.id,
-      inquiry_id: inquiryIdOf(slotId),
+      inquiry_id: inquiryId,
       screen: input.screen,
       length: input.message.length,
-      images: `${result.attached}/${input.images.length}`,
+      images: `${paths.length}/${input.images.length}`,
     });
     return json(200, {
       accepted: true,
-      inquiryId: inquiryIdOf(slotId),
-      attachmentsAttached: result.attached,
-      attachmentsFailed: result.failed,
+      inquiryId,
+      attachmentsAttached: paths.length,
+      attachmentsFailed: failed,
       duplicate: false,
     });
+  } catch (e) {
+    if (e instanceof InquiryError) throw e;
+    deps.log("inquiry_store_failed", {
+      inquiry_id: inquiryId,
+      error: e instanceof Error ? e.name : "unknown",
+    });
+    throw INTERNAL();
   } finally {
-    // 게시 전·중 어디서 실패해도 잡은 칸을 돌려준다(같은 requestId 로 다시 보낼 수 있게)
-    if (!posted) await store.release(slotId).catch(() => false);
+    if (!saved) await cleanup(store, images, id);
   }
 }
 
-async function post(
-  slack: SlackApi,
-  channel: string,
-  input: InquiryInput,
-  user: { id: string; reporter: Reporter },
-  inquiryId: string,
-  sentAt: Date
-): Promise<{ ts: string; attached: number; failed: number }> {
-  const header = buildHeader({
-    inquiryId,
-    screen: input.screen,
-    appVersion: input.appVersion,
-    reporter: user.reporter,
-    sentAt,
-  });
-  let ts: string;
-  try {
-    ts = await slack.postMessage(channel, header.text, header.blocks);
-  } catch (e) {
-    logSlack(e);
-    throw SLACK_FAILED();
-  }
-  try {
-    await slack.postMessage(channel, escapeMrkdwn(input.message), messageBlocks(input.message), ts);
-  } catch (e) {
-    logSlack(e);
-    // 슬랙이 거절했으면 머리만 남은 메시지를 지운다. 통신 오류는 글이 올라갔을 수 있어 남긴다(milot 과 같음)
-    if (e instanceof SlackRejectedError)
-      await slack.deleteMessage(channel, ts).catch(() => undefined);
-    throw SLACK_FAILED();
-  }
-  let attached = 0;
-  for (const [i, image] of input.images.entries()) {
-    try {
-      await slack.uploadImage(
-        channel,
-        ts,
-        image.bytes,
-        `${inquiryId}-${i + 1}.${image.ext}`,
-        `이미지 ${i + 1}`
-      );
-      attached += 1;
-    } catch (e) {
-      logSlack(e);
-    }
-  }
-  return { ts, attached, failed: input.images.length - attached };
-}
-
-function logSlack(e: unknown): void {
-  // 슬랙 오류 코드만 남긴다(토큰·본문 없음)
-  if (e instanceof SlackRejectedError)
-    console.warn(`[inquiry] slack ${e.method} rejected: ${e.slackError}`);
-  else if (e instanceof SlackNetworkError)
-    console.warn(`[inquiry] slack ${e.method} network error`);
-  else console.warn("[inquiry] slack call failed");
+/**
+ * 저장 실패 뒤 정리. 칸(pending 행)을 실제로 지웠을 때만 이미지를 지운다 —
+ * finish 응답만 잃고 DB 에는 접수된 경우(release=false) 접수된 문의의 이미지를 지우지 않기 위해서다.
+ * 여기서도 실패하면 1일 뒤 inquiry-feed purge 가 pending 행과 이미지를 정리한다.
+ */
+async function cleanup(store: SlotStore, images: ImageStore, id: number): Promise<void> {
+  const released = await store.release(id).catch(() => false);
+  if (released) await images.remove(candidateImagePaths(id)).catch(() => undefined);
 }

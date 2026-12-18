@@ -4,19 +4,14 @@ import {
   IMAGE_MAX_BYTES,
   InquiryError,
   SCREEN_LABELS,
-  SlackNetworkError,
-  SlackRejectedError,
-  buildHeader,
-  createSlackApi,
+  candidateImagePaths,
   decodeImage,
-  escapeMrkdwn,
-  formatKst,
   handleRequest,
-  messageBlocks,
+  imagePath,
   validateBody,
-  type Bytes,
   type Deps,
-  type SlackApi,
+  type FinishInput,
+  type ImageStore,
   type SlotStore,
   type TakeResult,
 } from "./lib.ts";
@@ -87,11 +82,12 @@ describe("validateBody", () => {
     expectInvalid(() => validateBody(body({ message: "가".repeat(2001) })), "message");
   });
 
-  it("이미지 3장은 받고 4장은 거절", () => {
-    expect(validateBody(body({ images: [JPEG, PNG, JPEG] })).images.map((i) => i.ext)).toEqual([
-      "jpg",
-      "png",
-      "jpg",
+  it("이미지 3장은 받고 4장은 거절, 형식별 확장자·Content-Type", () => {
+    const images = validateBody(body({ images: [JPEG, PNG, JPEG] })).images;
+    expect(images.map((i) => [i.ext, i.contentType])).toEqual([
+      ["jpg", "image/jpeg"],
+      ["png", "image/png"],
+      ["jpg", "image/jpeg"],
     ]);
     expectInvalid(() => validateBody(body({ images: [JPEG, PNG, JPEG, PNG] })), "images");
   });
@@ -145,155 +141,24 @@ describe("validateBody", () => {
   });
 });
 
-describe("슬랙 메시지", () => {
-  const reporter = { name: "홍<!channel>&길동", email: "hong@madup.com" };
-  const header = buildHeader({
-    inquiryId: "TM-42",
-    screen: "team",
-    appVersion: "0.9.16",
-    reporter,
-    sentAt: new Date("2026-12-18T05:07:00Z"),
-  });
-
-  it("알림 글: 접수번호·화면명·버전·이름(이메일), 제어 문법 이스케이프", () => {
-    expect(header.text).toBe(
-      "토큰 모니터 문의 · TM-42 · 내 팀 · v0.9.16 · 홍&lt;!channel&gt;&amp;길동(hong@madup.com)"
-    );
-  });
-
-  it("블록의 mrkdwn 은 모두 verbatim 이고 이름이 이스케이프된다", () => {
-    const serialized = JSON.stringify(header.blocks);
-    expect(serialized).not.toContain("<!channel>");
-    expect(serialized).toContain("홍&lt;!channel&gt;&amp;길동");
-    const texts = JSON.parse(serialized)
-      .flatMap((b: { text?: unknown; fields?: unknown[] }) => [b.text, ...(b.fields ?? [])])
-      .filter(Boolean);
-    expect(texts.length).toBe(4);
-    for (const t of texts) expect(t).toMatchObject({ type: "mrkdwn", verbatim: true });
-    expect(serialized).toContain("2026-12-18 14:07 KST");
-  });
-
-  it("사용자 글은 rich_text 원문 그대로(이스케이프 없음)", () => {
-    const raw = "<!here> a & b\n\n  <@U123> :smile:";
-    expect(messageBlocks(raw)).toEqual([
-      {
-        type: "rich_text",
-        elements: [{ type: "rich_text_section", elements: [{ type: "text", text: raw }] }],
-      },
+describe("이미지 경로", () => {
+  it("버킷 경로는 <id>/<n>.<ext>, 정리 후보는 1~3번 × jpg/png 6개", () => {
+    expect(imagePath(7, 2, "png")).toBe("7/2.png");
+    expect(candidateImagePaths(7)).toEqual([
+      "7/1.jpg",
+      "7/1.png",
+      "7/2.jpg",
+      "7/2.png",
+      "7/3.jpg",
+      "7/3.png",
     ]);
-  });
-
-  it("escapeMrkdwn·formatKst", () => {
-    expect(escapeMrkdwn("a<b>&c")).toBe("a&lt;b&gt;&amp;c");
-    expect(formatKst(new Date("2026-12-31T15:30:00Z"))).toBe("2027-01-01 00:30");
-  });
-});
-
-describe("createSlackApi", () => {
-  function fakeFetch(responses: Array<Record<string, unknown> | Error | Response>) {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    const fn = vi.fn(async (url: string, init?: RequestInit) => {
-      calls.push({ url, init });
-      const next = responses.shift();
-      if (next instanceof Error) throw next;
-      if (next instanceof Response) return next;
-      return new Response(JSON.stringify(next ?? { ok: true }));
-    });
-    return { fn, calls };
-  }
-
-  it("postMessage: 토큰 헤더, link_names·unfurl 끔, thread_ts", async () => {
-    const { fn, calls } = fakeFetch([{ ok: true, ts: "111.222" }]);
-    const api = createSlackApi("xoxb-test", "http://mock/api/", fn);
-    expect(await api.postMessage("C1", "t", [], "100.1")).toBe("111.222");
-    expect(calls[0].url).toBe("http://mock/api/chat.postMessage");
-    expect((calls[0].init?.headers as Record<string, string>).Authorization).toBe(
-      "Bearer xoxb-test"
-    );
-    expect(JSON.parse(String(calls[0].init?.body))).toMatchObject({
-      channel: "C1",
-      thread_ts: "100.1",
-      link_names: false,
-      unfurl_links: false,
-      unfurl_media: false,
-    });
-  });
-
-  it("ok=false 는 SlackRejectedError, 통신 오류·JSON 아님은 SlackNetworkError", async () => {
-    await expect(
-      createSlackApi(
-        "t",
-        "http://m",
-        fakeFetch([{ ok: false, error: "channel_not_found" }]).fn
-      ).postMessage("C", "t", [])
-    ).rejects.toBeInstanceOf(SlackRejectedError);
-    await expect(
-      createSlackApi("t", "http://m", fakeFetch([new TypeError("down")]).fn).postMessage(
-        "C",
-        "t",
-        []
-      )
-    ).rejects.toBeInstanceOf(SlackNetworkError);
-    await expect(
-      createSlackApi("t", "http://m", fakeFetch([new Response("<html>")]).fn).deleteMessage(
-        "C",
-        "1"
-      )
-    ).rejects.toBeInstanceOf(SlackNetworkError);
-  });
-
-  it("uploadImage: 주소 받기 → 토큰 없이 바이트 업로드 → 스레드에 완료", async () => {
-    const { fn, calls } = fakeFetch([
-      { ok: true, upload_url: "http://files/up/1", file_id: "F1" },
-      new Response("OK", { status: 200 }),
-      { ok: true },
-    ]);
-    const bytes = new Uint8Array([1, 2, 3]) as Bytes;
-    await createSlackApi("xoxb", "http://m", fn).uploadImage(
-      "C1",
-      "9.9",
-      bytes,
-      "TM-1-1.jpg",
-      "이미지 1"
-    );
-    expect(calls.map((c) => c.url)).toEqual([
-      "http://m/files.getUploadURLExternal",
-      "http://files/up/1",
-      "http://m/files.completeUploadExternal",
-    ]);
-    expect(String(calls[0].init?.body)).toBe("filename=TM-1-1.jpg&length=3");
-    expect((calls[1].init?.headers as Record<string, string>).Authorization).toBeUndefined();
-    const done = new URLSearchParams(String(calls[2].init?.body));
-    expect(done.get("channel_id")).toBe("C1");
-    expect(done.get("thread_ts")).toBe("9.9");
-    expect(JSON.parse(done.get("files") ?? "[]")).toEqual([{ id: "F1", title: "이미지 1" }]);
-  });
-
-  it("업로드 주소 POST 가 실패하면 SlackNetworkError", async () => {
-    const { fn } = fakeFetch([
-      { ok: true, upload_url: "http://files/up/1", file_id: "F1" },
-      new Response("no", { status: 500 }),
-    ]);
-    await expect(
-      createSlackApi("x", "http://m", fn).uploadImage(
-        "C",
-        "1",
-        new Uint8Array([1]) as Bytes,
-        "a.jpg",
-        "t"
-      )
-    ).rejects.toBeInstanceOf(SlackNetworkError);
   });
 });
 
 describe("handleRequest", () => {
   type Harness = {
     deps: Deps;
-    slack: {
-      postMessage: ReturnType<typeof vi.fn>;
-      deleteMessage: ReturnType<typeof vi.fn>;
-      uploadImage: ReturnType<typeof vi.fn>;
-    };
+    images: { upload: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
     store: {
       take: ReturnType<typeof vi.fn>;
       finish: ReturnType<typeof vi.fn>;
@@ -306,11 +171,9 @@ describe("handleRequest", () => {
     opts: { take?: TakeResult | Error; user?: boolean; configured?: boolean } = {}
   ): Harness {
     const logs: Harness["logs"] = [];
-    let n = 0;
-    const slack = {
-      postMessage: vi.fn(async () => `100.${++n}`),
-      deleteMessage: vi.fn(async () => undefined),
-      uploadImage: vi.fn(async () => undefined),
+    const images = {
+      upload: vi.fn(async (_path: string, _bytes: Uint8Array, _type: string) => undefined),
+      remove: vi.fn(async (_paths: string[]) => undefined),
     };
     const take = opts.take ?? { outcome: "ok", id: 7 };
     const store = {
@@ -318,22 +181,18 @@ describe("handleRequest", () => {
         if (take instanceof Error) throw take;
         return take;
       }),
-      finish: vi.fn(async () => true),
-      release: vi.fn(async () => true),
+      finish: vi.fn(async (_id: number, _input: FinishInput) => true),
+      release: vi.fn(async (_id: number) => true),
     };
     const deps: Deps = {
       getUser: vi.fn(async (token: string) =>
-        opts.user === false || token !== TOKEN
-          ? null
-          : { id: "u-1", reporter: { name: "홍길동", email: "hong@madup.com" } }
+        opts.user === false || token !== TOKEN ? null : { id: "u-1" }
       ),
       store: vi.fn(() => store as unknown as SlotStore),
-      slack: opts.configured === false ? null : (slack as unknown as SlackApi),
-      channel: opts.configured === false ? null : "C-INQ",
-      now: () => new Date("2026-12-18T05:07:00Z"),
+      images: opts.configured === false ? null : (images as unknown as ImageStore),
       log: (event, fields) => logs.push([event, fields]),
     };
-    return { deps, slack, store, logs };
+    return { deps, images, store, logs };
   }
 
   function request(
@@ -382,10 +241,10 @@ describe("handleRequest", () => {
       401
     );
     expect(h.store.take).not.toHaveBeenCalled();
-    expect(h.slack.postMessage).not.toHaveBeenCalled();
+    expect(h.images.upload).not.toHaveBeenCalled();
   });
 
-  it("본문 검증 실패는 400(field 포함)이고 칸을 잡지 않는다", async () => {
+  it("본문 검증 실패·본문 과대는 400(field 포함)이고 칸을 잡지 않는다", async () => {
     const h = harness();
     const r = await call(h, request(body({ message: "" })));
     expect(r.res.status).toBe(400);
@@ -402,7 +261,7 @@ describe("handleRequest", () => {
     expect(h.store.take).not.toHaveBeenCalled();
   });
 
-  it("시크릿이 없으면 503", async () => {
+  it("서버 키가 없으면 503 이고 칸을 잡지 않는다", async () => {
     const h = harness({ configured: false });
     const r = await call(h, request(body()));
     expect(r.res.status).toBe(503);
@@ -410,21 +269,22 @@ describe("handleRequest", () => {
     expect(h.store.take).not.toHaveBeenCalled();
   });
 
-  it("10분 5건 초과는 429 + retryAfter + Retry-After 헤더, 슬랙 호출 없음", async () => {
+  it("10분 5건 초과는 429 + retryAfter + Retry-After 헤더, 업로드 없음", async () => {
     const h = harness({ take: { outcome: "rate_limited", retry_after: 125.2 } });
-    const r = await call(h, request(body()));
+    const r = await call(h, request(body({ images: [JPEG] })));
     expect(r.res.status).toBe(429);
     expect(r.json).toMatchObject({ code: "INQUIRY_RATE_LIMITED", retryAfter: 126 });
     expect(r.res.headers.get("retry-after")).toBe("126");
-    expect(h.slack.postMessage).not.toHaveBeenCalled();
+    expect(h.images.upload).not.toHaveBeenCalled();
     expect(h.store.release).not.toHaveBeenCalled();
   });
 
-  it("같은 requestId 처리 중이면 409, 이미 접수됐으면 다시 게시하지 않고 저장된 결과", async () => {
+  it("같은 requestId 처리 중이면 409, 이미 접수됐으면 다시 저장하지 않고 저장된 결과", async () => {
     const busy = harness({ take: { outcome: "in_progress", id: 7, retry_after: 30 } });
     const r1 = await call(busy, request(body()));
     expect(r1.res.status).toBe(409);
     expect(r1.json).toMatchObject({ code: "INQUIRY_IN_PROGRESS", retryAfter: 30 });
+    expect(busy.store.release).not.toHaveBeenCalled();
 
     const dup = harness({
       take: { outcome: "duplicate", id: 7, attachments_attached: 2, attachments_failed: 1 },
@@ -438,13 +298,13 @@ describe("handleRequest", () => {
       attachmentsFailed: 1,
       duplicate: true,
     });
-    expect(dup.slack.postMessage).not.toHaveBeenCalled();
-    expect(dup.slack.uploadImage).not.toHaveBeenCalled();
+    expect(dup.images.upload).not.toHaveBeenCalled();
+    expect(dup.store.finish).not.toHaveBeenCalled();
   });
 
-  it("정상 접수(이미지 0장): 본 메시지 1 + 스레드 글 1, 결과 저장", async () => {
+  it("정상 접수(이미지 0장): 본문·화면·버전을 finish 로 저장, 응답 모양 유지", async () => {
     const h = harness();
-    const r = await call(h, request(body()));
+    const r = await call(h, request(body({ message: "  두 줄\n문의  " })));
     expect(r.res.status).toBe(200);
     expect(r.json).toEqual({
       accepted: true,
@@ -454,103 +314,124 @@ describe("handleRequest", () => {
       duplicate: false,
     });
     expect(h.store.take).toHaveBeenCalledWith(REQUEST_ID);
-    expect(h.slack.postMessage).toHaveBeenCalledTimes(2);
-    const [headerCall, threadCall] = h.slack.postMessage.mock.calls;
-    expect(headerCall[0]).toBe("C-INQ");
-    expect(headerCall[1]).toBe(
-      "토큰 모니터 문의 · TM-7 · 내 팀 · v0.9.16 · 홍길동(hong@madup.com)"
-    );
-    expect(headerCall[3]).toBeUndefined();
-    expect(threadCall[3]).toBe("100.1");
-    expect(threadCall[2]).toEqual(messageBlocks("팀 화면 그래프가 잘려요"));
-    expect(h.store.finish).toHaveBeenCalledWith(7, "100.1", 0, 0);
+    expect(h.store.finish).toHaveBeenCalledWith(7, {
+      message: "두 줄\n문의",
+      screen: "team",
+      appVersion: "0.9.16",
+      imagePaths: [],
+      failed: 0,
+    });
+    expect(h.images.upload).not.toHaveBeenCalled();
     expect(h.store.release).not.toHaveBeenCalled();
     expect(r.res.headers.get("access-control-allow-origin")).toBe("*");
   });
 
-  it("이미지 3장 중 1장 실패: 글은 접수, attached 2 / failed 1, 순서대로 이름 붙임", async () => {
+  it("이미지 3장: <id>/<n>.<ext> 경로·형식별 Content-Type 으로 순서대로 올리고 경로를 저장", async () => {
     const h = harness();
-    h.slack.uploadImage
+    const r = await call(h, request(body({ images: [JPEG, PNG, JPEG] })));
+    expect(r.res.status).toBe(200);
+    expect(r.json).toMatchObject({ attachmentsAttached: 3, attachmentsFailed: 0 });
+    expect(h.images.upload.mock.calls.map((c) => [c[0], c[2]])).toEqual([
+      ["7/1.jpg", "image/jpeg"],
+      ["7/2.png", "image/png"],
+      ["7/3.jpg", "image/jpeg"],
+    ]);
+    expect(h.images.upload.mock.calls[1][1]).toBeInstanceOf(Uint8Array);
+    expect(h.store.finish.mock.calls[0][1]).toMatchObject({
+      imagePaths: ["7/1.jpg", "7/2.png", "7/3.jpg"],
+      failed: 0,
+    });
+  });
+
+  it("이미지 1장 업로드 실패: 글은 접수, attached 2 / failed 1, 실패한 경로는 저장하지 않음", async () => {
+    const h = harness();
+    h.images.upload
       .mockImplementationOnce(async () => undefined)
       .mockImplementationOnce(async () => {
-        throw new SlackRejectedError("files.completeUploadExternal", "not_in_channel");
+        throw new Error("storage upload failed");
       });
     const r = await call(h, request(body({ images: [JPEG, PNG, JPEG] })));
     expect(r.res.status).toBe(200);
     expect(r.json).toMatchObject({ attachmentsAttached: 2, attachmentsFailed: 1 });
-    expect(h.slack.uploadImage.mock.calls.map((c) => [c[3], c[4]])).toEqual([
-      ["TM-7-1.jpg", "이미지 1"],
-      ["TM-7-2.png", "이미지 2"],
-      ["TM-7-3.jpg", "이미지 3"],
-    ]);
-    expect(h.store.finish).toHaveBeenCalledWith(7, "100.1", 2, 1);
+    expect(h.store.finish.mock.calls[0][1]).toMatchObject({
+      imagePaths: ["7/1.jpg", "7/3.jpg"],
+      failed: 1,
+    });
+    expect(h.logs.find(([e]) => e === "inquiry_image_failed")?.[1]).toEqual({
+      inquiry_id: "TM-7",
+      index: 2,
+    });
   });
 
-  it("본 메시지 게시 실패: 502, 칸 반환, 지울 메시지 없음", async () => {
+  it("본문 저장(finish) 예외: 500, 칸 반환 + 올린 이미지 정리", async () => {
     const h = harness();
-    h.slack.postMessage.mockRejectedValueOnce(
-      new SlackRejectedError("chat.postMessage", "not_in_channel")
-    );
-    const r = await call(h, request(body()));
-    expect(r.res.status).toBe(502);
-    expect(r.json.code).toBe("INQUIRY_SLACK_FAILED");
-    expect(h.store.release).toHaveBeenCalledWith(7);
-    expect(h.slack.deleteMessage).not.toHaveBeenCalled();
-    expect(h.store.finish).not.toHaveBeenCalled();
-  });
-
-  it("스레드 글을 슬랙이 거절: 본 메시지 삭제 + 칸 반환 + 502", async () => {
-    const h = harness();
-    h.slack.postMessage
-      .mockImplementationOnce(async () => "100.1")
-      .mockRejectedValueOnce(new SlackRejectedError("chat.postMessage", "invalid_blocks"));
-    const r = await call(h, request(body()));
-    expect(r.res.status).toBe(502);
-    expect(h.slack.deleteMessage).toHaveBeenCalledWith("C-INQ", "100.1");
-    expect(h.store.release).toHaveBeenCalledWith(7);
-  });
-
-  it("스레드 글 통신 오류: 글이 올라갔을 수 있어 본 메시지는 남기고 칸만 반환", async () => {
-    const h = harness();
-    h.slack.postMessage
-      .mockImplementationOnce(async () => "100.1")
-      .mockRejectedValueOnce(new SlackNetworkError("chat.postMessage"));
-    const r = await call(h, request(body()));
-    expect(r.res.status).toBe(502);
-    expect(h.slack.deleteMessage).not.toHaveBeenCalled();
-    expect(h.store.release).toHaveBeenCalledWith(7);
-  });
-
-  it("결과 저장 실패는 이미 게시됐으므로 200, 칸은 지우지 않는다", async () => {
-    const h = harness();
-    h.store.finish.mockRejectedValueOnce(new Error("rpc finish_inquiry failed: 500"));
-    const r = await call(h, request(body()));
-    expect(r.res.status).toBe(200);
-    expect(h.store.release).not.toHaveBeenCalled();
-    expect(h.logs.map(([e]) => e)).toContain("inquiry_finish_not_saved");
-  });
-
-  it("칸 잡기(DB) 실패는 500 INQUIRY_INTERNAL, 슬랙 호출 없음", async () => {
-    const h = harness({ take: new Error("rpc take_inquiry_slot failed: PGRST202") });
-    const r = await call(h, request(body()));
+    h.store.finish.mockRejectedValueOnce(new Error("rpc finish_inquiry failed: 22023"));
+    const r = await call(h, request(body({ images: [PNG] })));
     expect(r.res.status).toBe(500);
     expect(r.json.code).toBe("INQUIRY_INTERNAL");
-    expect(h.slack.postMessage).not.toHaveBeenCalled();
+    expect(h.store.release).toHaveBeenCalledWith(7);
+    expect(h.images.remove).toHaveBeenCalledWith(candidateImagePaths(7));
+    expect(h.logs.map(([e]) => e)).toContain("inquiry_store_failed");
   });
 
-  it("응답·로그에 토큰과 문의 본문이 없다", async () => {
+  it("finish 가 false(이미 pending 아님)여도 500 + 정리", async () => {
+    const h = harness();
+    h.store.finish.mockResolvedValueOnce(false);
+    const r = await call(h, request(body()));
+    expect(r.res.status).toBe(500);
+    expect(h.store.release).toHaveBeenCalledWith(7);
+  });
+
+  it("칸을 못 지웠으면(release=false·예외) 이미지는 지우지 않는다 — 실제로는 접수됐을 수 있음", async () => {
+    const h = harness();
+    h.store.finish.mockRejectedValueOnce(new Error("network"));
+    h.store.release.mockResolvedValueOnce(false);
+    expect((await call(h, request(body({ images: [JPEG] })))).res.status).toBe(500);
+    expect(h.images.remove).not.toHaveBeenCalled();
+
+    const h2 = harness();
+    h2.store.finish.mockRejectedValueOnce(new Error("network"));
+    h2.store.release.mockRejectedValueOnce(new Error("network"));
+    expect((await call(h2, request(body({ images: [JPEG] })))).res.status).toBe(500);
+    expect(h2.images.remove).not.toHaveBeenCalled();
+  });
+
+  it("이미지 정리 실패는 응답을 바꾸지 않는다(500 유지)", async () => {
+    const h = harness();
+    h.store.finish.mockRejectedValueOnce(new Error("x"));
+    h.images.remove.mockRejectedValueOnce(new Error("storage remove failed"));
+    expect((await call(h, request(body({ images: [JPEG] })))).res.status).toBe(500);
+  });
+
+  it("칸 잡기(DB) 실패는 500 INQUIRY_INTERNAL, 업로드·release 없음", async () => {
+    const h = harness({ take: new Error("rpc take_inquiry_slot failed: PGRST202") });
+    const r = await call(h, request(body({ images: [JPEG] })));
+    expect(r.res.status).toBe(500);
+    expect(r.json.code).toBe("INQUIRY_INTERNAL");
+    expect(h.images.upload).not.toHaveBeenCalled();
+    expect(h.store.release).not.toHaveBeenCalled();
+  });
+
+  it("응답·로그에 토큰과 문의 본문·이미지가 없다", async () => {
     const h = harness();
     const secretText = "비밀번호는 hunter2 입니다";
     const ok = await call(h, request(body({ message: secretText, images: [JPEG] })));
     const bad = await call(h, request(body({ message: "" })));
-    const all = [ok.text, bad.text, JSON.stringify(h.logs)].join("\n");
+    const h2 = harness();
+    h2.store.finish.mockRejectedValueOnce(new Error("x"));
+    const failed = await call(h2, request(body({ message: secretText })));
+    const all = [ok.text, bad.text, failed.text, JSON.stringify(h.logs), JSON.stringify(h2.logs)].join(
+      "\n"
+    );
     expect(all).not.toContain(TOKEN);
     expect(all).not.toContain(secretText);
     expect(all).not.toContain(JPEG.slice(30, 60));
-    expect(h.logs.find(([e]) => e === "inquiry_posted")?.[1]).toMatchObject({
+    expect(h.logs.find(([e]) => e === "inquiry_saved")?.[1]).toEqual({
       user_id: "u-1",
       inquiry_id: "TM-7",
+      screen: "team",
       length: secretText.length,
+      images: "1/1",
     });
   });
 });
