@@ -3,7 +3,7 @@
 버전별 패치 내역. 최신 버전이 위. README 의 "최근 패치" 섹션은 이 파일의 맨 위 항목만 요약한다.
 설치 파일은 [GitHub Releases](https://github.com/madup-dct/madup-token-monitor/releases) 참고.
 
-## v0.9.18 — 미발행
+## v0.9.18 (2026-12-22)
 
 - Claude Opus 5.6·Sonnet 5.6 사용량을 [공식 단가](https://platform.claude.com/docs/en/about-claude/pricing)로 계산합니다(100만 토큰당 Opus 입력 $4·출력 $20, Sonnet 입력 $2·출력 $10, 캐시 읽기는 입력의 0.05배). 이전에는 Opus 5.6이 입력 $5·출력 $25·캐시 읽기 $0.50으로, Sonnet 5.6이 캐시 읽기 $0.20으로 더 비싸게 계산됐고, 이미 쌓인 기록은 첫 실행 때 다시 계산합니다.
 
