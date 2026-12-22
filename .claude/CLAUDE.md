@@ -253,6 +253,10 @@ bash scripts/release.sh
   Opus 5.5 $4/캐시 $0.20/$20, Sonnet 5.5 $2/$0.10/$10, Haiku 5.5 $0.10/$0.50(요청 입력 100K 초과
   $0.50/$2.50, 캐시 읽기 배율은 자료에 없어 기본 0.1), Fable·Mythos 5.2 $8/$0.20/$40.
   Hermes 의 `opus`/`sonnet` 별칭도 이 키로 푼다(`hermes.rs::resolve_model`).
+- 2026-12-22: `claude-opus-5-6`, `claude-sonnet-5-6`(2026-12-21 출시) 키가 없어 Opus 5.6 은 generic `claude-opus`
+  ($5/$25, 캐시 읽기 0.1x)로, Sonnet 5.6 은 `claude-sonnet-5`(캐시 읽기 0.1x)로 계산되고 있었다. 명시 키 추가:
+  5.5 와 같은 Opus $4/캐시 $0.20/$20, Sonnet $2/$0.10/$10(1M 까지 할증 없음). Bedrock `global.anthropic.claude-*-5-6`
+  과 `[1m]` 표기는 포함 매칭으로 같은 키에 걸린다. Hermes 짧은 별칭(`opus`/`sonnet`)은 5.5 그대로 둔다.
 
 ### 6.9 Supabase RPC 날짜 경계는 `kst_today()` — `current_date`(UTC) 금지
 - 날짜 버킷(`usage_aggregates.date` 등)은 클라이언트가 KST 달력 날짜로 만들지만

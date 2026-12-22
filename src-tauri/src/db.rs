@@ -455,6 +455,37 @@ mod tests {
         assert_eq!(recalc_cost_events(&conn, true).unwrap(), 0);
     }
 
+    // 회귀: 5.6 세대 키가 없던 단가표로 적재된 행(Opus 5.6 → generic claude-opus $5/$25·캐시 0.1x,
+    // Sonnet 5.6 → claude-sonnet-5 캐시 0.1x)은 단가표가 바뀐 첫 기동에 공식 단가로 재계산되고
+    // usage 워터마크가 지워져 Supabase 에 다시 올라간다.
+    #[test]
+    fn test_5_6_generation_events_repriced_after_price_table_update() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        // 옛 대체 단가로 계산된 값: opus 1M 입력 $5 + 1M 캐시 읽기 $0.50, sonnet 1M 캐시 읽기 $0.20.
+        conn.execute_batch(
+            "INSERT INTO usage_events (source, model, ts, input_tokens, cache_read, cost_usd)
+             VALUES ('claude', 'claude-opus-5-6', 1, 1000000, 1000000, 5.5),
+                    ('hermes', 'claude-sonnet-5-6', 2, 0, 1000000, 0.2);",
+        )
+        .unwrap();
+        set_sync_state(&conn, SYNC_WM_USAGE, "2").unwrap();
+        set_sync_state(&conn, PRICING_FINGERPRINT, "before-5-6").unwrap();
+        migrate(&conn).unwrap();
+        for (ts, expected) in [(1, 4.2), (2, 0.1)] {
+            let cost: f64 = conn
+                .query_row(
+                    "SELECT cost_usd FROM usage_events WHERE ts = ?1",
+                    [ts],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!((cost - expected).abs() < 1e-9, "ts={ts} cost={cost}");
+        }
+        assert_eq!(get_sync_state(&conn, SYNC_WM_USAGE), None);
+        assert_eq!(recalc_cost_events(&conn, true).unwrap(), 0);
+    }
+
     #[test]
     fn test_gpt_6_astra_backfill_preserves_tokens_and_resets_usage_sync_once() {
         let conn = Connection::open_in_memory().unwrap();

@@ -210,6 +210,42 @@ fn resolve_model_maps_claude_aliases_to_priced_ids() {
     );
 }
 
+// Hermes 가 5.6 을 전체 ID·provider 접두어·점 표기로 남겨도 5.6 단가에 걸려야 한다.
+// 짧은 별칭(opus/sonnet)은 5.5 로 고정한다 — Hermes 기본값이 바뀌기 전까지 바꾸지 않는다.
+#[test]
+fn resolve_model_keeps_5_6_ids_priced_at_5_6_rates() {
+    for (raw, want) in [
+        ("claude-opus-5-6", "claude-opus-5-6"),
+        ("anthropic/claude-opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6"),
+        ("opus-5.6", "claude-opus-5-6"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("anthropic/claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("sonnet-5.6", "claude-sonnet-5-6"),
+    ] {
+        assert_eq!(resolve_model(raw), want, "{raw}");
+    }
+    let rates = |raw: &str| {
+        let m = resolve_model(raw);
+        let c = |i, o, r| crate::pricing::calc_cost_usd(&m, i, o, r, 0, 0);
+        (c(1_000_000, 0, 0), c(0, 1_000_000, 0), c(0, 0, 1_000_000))
+    };
+    for (raw, want) in [
+        ("anthropic/claude-opus-5-6", (4.0, 20.0, 0.20)),
+        ("sonnet-5.6", (2.0, 10.0, 0.10)),
+    ] {
+        let got = rates(raw);
+        assert!(
+            (got.0 - want.0).abs() < 1e-9
+                && (got.1 - want.1).abs() < 1e-9
+                && (got.2 - want.2).abs() < 1e-9,
+            "{raw}: got {got:?}, want {want:?}"
+        );
+    }
+    assert_eq!(resolve_model("opus"), "claude-opus-5-5");
+    assert_eq!(resolve_model("sonnet"), "claude-sonnet-5-5");
+}
+
 #[test]
 fn poll_maps_rows_and_repeated_polls_never_double_count() {
     let dir = temp_dir("idempotent");

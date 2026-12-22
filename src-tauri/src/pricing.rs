@@ -477,6 +477,50 @@ mod tests {
         assert!((c("claude-haiku-4-5", m, 0, 0, 0, 0) - 1.0).abs() < 1e-9);
     }
 
+    // 회귀: 5.6 세대(2026-12-21 출시)는 5.5 와 같은 단가·캐시 배율이다 (공식 단가표 2026-12-22 확인:
+    // Opus 5.6 $4/$20, Sonnet 5.6 $2/$10, 캐시 읽기 0.05x, 5분 쓰기 1.25x, 1시간 쓰기 2x).
+    // 키가 없으면 Opus 5.6 은 generic claude-opus($5/$25, 캐시 읽기 0.1x)로, Sonnet 5.6 은
+    // claude-sonnet-5(캐시 읽기 0.1x)로 매칭돼 과대 계상됐다. Bedrock·1M 표기도 같은 키에 걸려야 한다.
+    #[test]
+    fn test_calc_cost_5_6_generation_official_rates() {
+        let m = 1_000_000;
+        for (model, input, output, read) in [
+            ("claude-opus-5-6", 4.0, 20.0, 0.20),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
+        ] {
+            for id in [
+                model.to_owned(),
+                format!("{model}[1m]"),
+                format!("global.anthropic.{model}"),
+            ] {
+                let c = |i, o, r, w5, w1| calc_cost_usd(&id, i, o, r, w5, w1);
+                let got = [
+                    c(m, 0, 0, 0, 0),
+                    c(0, m, 0, 0, 0),
+                    c(0, 0, m, 0, 0),
+                    c(0, 0, 0, m, 0),
+                    c(0, 0, 0, 0, m),
+                ];
+                // 입력, 출력, 캐시 읽기, 5분 쓰기(1.25x), 1시간 쓰기(2x)
+                let want = [input, output, read, 1.25 * input, 2.0 * input];
+                assert!(
+                    got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                    "{id}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+        // 공식 예시(Opus 5.6): 비캐시 입력 10K + 캐시 읽기 40K + 출력 15K = $0.04 + $0.008 + $0.30.
+        let example = calc_cost_usd("claude-opus-5-6", 10_000, 15_000, 40_000, 0, 0);
+        assert!((example - 0.348).abs() < 1e-9, "opus-5-6 example={example}");
+        // 긴 컨텍스트 할증 없음(1M 까지 표준 단가).
+        let long = calc_cost_usd("claude-sonnet-5-6", 900_000, 0, 0, 0, 0);
+        assert!((long - 1.8).abs() < 1e-9, "sonnet-5-6 900K input={long}");
+        // 5.5 키와 세대 generic 키는 그대로.
+        assert!((calc_cost_usd("claude-opus-5-5", 0, 0, m, 0, 0) - 0.20).abs() < 1e-9);
+        assert!((calc_cost_usd("claude-sonnet-5", 0, 0, m, 0, 0) - 0.20).abs() < 1e-9);
+        assert!((calc_cost_usd("claude-opus", m, 0, 0, 0, 0) - 5.0).abs() < 1e-9);
+    }
+
     // 회귀: Fable 5.1 은 cache read 만 0.025x($0.25/MTok). 나머지 항목은 Fable 5 와 동일.
     // 키가 없으면 claude-fable-5 로 매칭돼 cache read 가 4배($1.00) 과대 계상됐다.
     #[test]
