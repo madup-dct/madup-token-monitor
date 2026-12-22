@@ -1,0 +1,134 @@
+name: auto-release
+
+# main push 자동 릴리스 — 버전(package.json)의 태그가 아직 없을 때만 돈다.
+#   detect → test(ci.yml) → tag → macos(macos-release.yml) → windows(windows-release.yml, publish=true) → publish(latest)
+# 버전을 그대로 둔 push 는 detect 만 돌고 나머지 job 은 건너뛴다(skipped).
+# 버전과 docs/RELEASE_NOTES.md 항목은 수정 PR 안에서 함께 올린다(.claude/CLAUDE.md §5·§8).
+# 판정을 "태그 없음"으로 하므로, 테스트 실패 등으로 태그 전에 멈춘 버전은 다음 main push 또는
+# 이 워크플로 수동 실행 때 다시 시도된다. 태그를 만든 뒤 실패하면 macos-release/windows-release 를
+# 수동으로 이어서 돌리고 `gh release edit <tag> --draft=false --latest` 로 발행한다.
+#
+# GITHUB_TOKEN 으로 만든 태그·릴리스는 다른 워크플로를 깨우지 않으므로, 빌드 워크플로는 이 run 안에서
+# workflow_call 로 차례대로 부른다.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: detect version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: v
+        name: Compare package.json version with existing tags
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --silent 2>/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${TAG} 태그가 이미 있어 릴리스를 건너뜀 (버전을 올리지 않은 push)"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${TAG} 태그 없음 → 자동 릴리스 진행"
+          fi
+
+  test:
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  tag:
+    name: create tag
+    needs: [detect, test]
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.detect.outputs.tag }}
+    steps:
+      - name: Create tag at the pushed commit
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" --silent
+          echo "::notice::${TAG} → ${GITHUB_SHA}"
+
+  macos:
+    needs: [detect, tag]
+    if: needs.detect.outputs.release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/macos-release.yml
+    with:
+      tag: ${{ needs.detect.outputs.tag }}
+    secrets: inherit
+
+  windows:
+    needs: [detect, macos]
+    if: needs.detect.outputs.release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/windows-release.yml
+    with:
+      tag: ${{ needs.detect.outputs.tag }}
+      publish: true
+    secrets: inherit
+
+  publish:
+    name: publish release
+    needs: [detect, windows]
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.detect.outputs.tag }}
+    steps:
+      - name: Check assets and latest.json before publishing
+        run: |
+          V="${TAG#v}"
+          names="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in latest.json \
+            "madup-token-monitor_${V}_aarch64.app.tar.gz" "madup-token-monitor_${V}_aarch64.app.tar.gz.sig" \
+            "madup-token-monitor_${V}_x86_64.app.tar.gz" "madup-token-monitor_${V}_x86_64.app.tar.gz.sig" \
+            "madup-token-monitor_${V}_aarch64.dmg" "madup-token-monitor_${V}_x64.dmg" \
+            "madup-token-monitor_${V}_x64-setup.exe" "madup-token-monitor_${V}_x64-setup.exe.sig"; do
+            echo "$names" | grep -qxF "$f" || { echo "::error::자산 없음: $f"; exit 1; }
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json --output latest.json
+          jq -e --arg v "$V" '.version == $v and (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64"))
+            and ([.platforms[].signature | length > 0] | all)' latest.json
+
+      - name: Publish as latest
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Check updater endpoint serves the new version
+        run: |
+          for i in 1 2 3 4 5 6; do
+            got="$(curl -sL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json" | jq -r .version || true)"
+            [ "$got" = "${TAG#v}" ] && { echo "updater endpoint: $got"; exit 0; }
+            sleep 10
+          done
+          echo "::error::releases/latest/download/latest.json 이 ${TAG#v} 를 주지 않음 (got: $got)"
+          exit 1
