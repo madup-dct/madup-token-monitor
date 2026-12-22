@@ -120,6 +120,22 @@ pnpm tauri build
 
 ## 5. 빌드 / 릴리즈 흐름
 
+**자동 릴리스 (2026-12-22~, 기본 경로)** — 정하늘 방침 "배포까지 완전 자동화".
+
+- 수정 PR 안에서 `package.json`·`src-tauri/tauri.conf.json` 버전과 `docs/RELEASE_NOTES.md` 의
+  `## vX.Y.Z (YYYY-MM-DD)` 항목, README "최근 패치" 를 함께 올린다. 사용자 영향이 없는 PR(CI·문서)은 버전을 그대로 둔다.
+- PR 필수 검사(main 브랜치 보호): `version check`(`scripts/check-version.sh` — 두 버전 일치·노트 항목 존재·'미발행' 없음),
+  `test and build`(vitest, `pnpm build`, `cargo test`, macos-latest), `secret scan`(gitleaks). 정의는 `.github/workflows/ci.yml`.
+- main 에 병합되면 `.github/workflows/auto-release.yml` 이 `v<버전>` 태그가 없을 때만
+  테스트(ci.yml) → 태그 → `macos-release.yml` → `windows-release.yml`(publish=true) → 발행(latest)·업데이트 주소 확인까지 돈다.
+  버전을 그대로 둔 push 는 `detect version` 만 돌고 나머지는 skipped.
+- 태그 전에 실패하면 다음 main push 나 auto-release 수동 실행이 다시 시도한다. 태그 뒤에 실패하면 아래 수동 워크플로를
+  이어서 돌리고 `gh release edit vX.Y.Z --draft=false --latest` 로 발행한다.
+- 로컬 빌드는 기본 MacOSX27 SDK 에서 `tapi error: unknown architecture arm64e.x1-macos` 로 링크가 실패한다
+  (`SDKROOT=…/MacOSX26.5.sdk` 로 피할 수 있으나 릴리스는 Actions 경로를 쓴다).
+
+**수동 릴리즈 (예비 경로)** — 아래 로컬 스크립트나 두 워크플로의 수동 실행(workflow_dispatch).
+
 **로컬 릴리즈** — GitHub Actions(macOS 러너) 비용 폭주로 CI 빌드를 폐지했다.
 빌드·서명·업로드를 전부 로컬에서 수행. (`build.yml`/`release.yml` 삭제됨.)
 
@@ -408,7 +424,8 @@ rowid 재사용으로 워터마크가 신규 이벤트를 영구 누락시킨다
 - **릴리즈 노트 (2026-09-10 확정)**: 패치 공지는 Slack 메시지가 아니라 **`docs/RELEASE_NOTES.md`** 로.
   사용자 영향이 있는 변경(비용 계산·수집 범위·UI 동작)은 릴리즈 노트에 버전 항목을 **최신 위**로 추가하고,
   `README.md` 의 "최근 패치" 섹션은 **가장 최근 1건만** 요약 + 릴리즈 노트 링크를 유지한다 (누적 금지).
-  미발행 변경은 "vX.Y.Z — 미발행" 으로 두고 publish 시 날짜로 교체. GitHub Release 본문은 이 항목을 그대로 쓴다.
+  **버전·노트는 수정 PR 안에서 함께 올린다(2026-12-22~)**: 머리줄은 처음부터 `## vX.Y.Z (YYYY-MM-DD)`, '미발행' 표기는
+  쓰지 않는다(`scripts/check-version.sh` 가 막는다). main 병합 = 자동 릴리스(§5). GitHub Release 본문은 이 항목을 그대로 쓴다.
 - **공유 컴포넌트 일관성 (No-Duplicate UI 규칙)** — 같은 시각/UX 의 컴포넌트는
   한 곳에만 정의하고 모든 페이지에서 import. 새 페이지에서 비슷한 UI 가 필요해도
   인라인으로 다시 만들지 말 것. 인라인을 발견하면 공유 컴포넌트로 마이그레이션:
@@ -480,7 +497,7 @@ rowid 재사용으로 워터마크가 신규 이벤트를 영구 누락시킨다
 - [ ] 새 RPC / DB 변경이면 `supabase/migrations/*.sql` 작성 + Studio 적용
 - [ ] 새 Tauri command 면 `lib.rs` 의 `invoke_handler!` 에 추가
 - [ ] 새 plugin 권한이면 `capabilities/default.json` 의 `permissions` 에 추가
-- [ ] 버전 bump 시 `package.json` + `src-tauri/tauri.conf.json` 둘 다 (스크립트가 불일치 시 중단)
+- [ ] 버전 bump 시 `package.json` + `src-tauri/tauri.conf.json` 둘 다 + RELEASE_NOTES `## vX.Y.Z (날짜)` (`bash scripts/check-version.sh`)
 - [ ] 사용자 영향 변경이면 `docs/RELEASE_NOTES.md` 항목 추가 + README "최근 패치" 최신 1건으로 교체
 - [ ] `.env` 변수 새로 추가 시 로컬 `.env` 갱신 (CI 없음 — `scripts/release.sh` 는 로컬 `.env` 를 그대로 사용)
 

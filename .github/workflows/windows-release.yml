@@ -8,6 +8,9 @@ name: windows-release
 #   2) 문제 없으면 publish=true 로 다시 실행 → exe/sig 업로드 후 latest.json 교체
 #
 #   gh workflow run windows-release.yml -f tag=v0.9.9 -f publish=false
+#
+# auto-release.yml 은 macos-release 다음에 workflow_call(publish=true)로 부른다. 빌드·서명 검증·
+# smoke 가 통과해야 publish job 이 돌므로 자동 경로에서는 publish=false 사전 실행을 따로 하지 않는다.
 
 on:
   workflow_dispatch:
@@ -21,6 +24,16 @@ on:
         required: true
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      tag:
+        description: 대상 릴리즈 태그 (예 v0.9.9). Draft 릴리스와 latest.json 이 먼저 있어야 한다.
+        required: true
+        type: string
+      publish:
+        description: 릴리즈에 업로드하고 latest.json 교체
+        required: true
+        type: boolean
 
 permissions:
   contents: read
